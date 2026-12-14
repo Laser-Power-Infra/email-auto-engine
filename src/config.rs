@@ -52,7 +52,8 @@ pub struct Mailbox {
     #[serde(default)]
     pub include_trash: bool,
     pub senders: Vec<String>,
-    /// "YYYY-MM-DD": mails older than this are not read. Without it the whole folder is read once.
+    /// "YYYY-MM-DD": the first run reads the mails from this date on. Without it the engine works in real time:
+    /// only mails that arrive after its first start are read.
     pub since: Option<String>,
 }
 

@@ -10,7 +10,8 @@ host          = "imap.gmail.com"
 password_env  = "MAILBOX_A_PASSWORD"   # name of the line in .env that holds the app password
 include_trash = true                   # this mailbox is full, so also read its Trash
 # include_inbox = false                # add this to read only Trash
-since        = "2026-12-02"           # optional: mails older than this are not read
+# since       = "2026-12-02"          # optional: also read the past, from this date on. Without it only mails that
+                                       # arrive after the engine's first start are read (real time).
 # Mails from these senders are saved. To add one, add a line: one address, or "@domain" for a whole domain.
 # List your own staff by full address: a message they forward is read as the customer's enquiry.
 senders = [

@@ -10,14 +10,14 @@ pub fn connect(url: &str) -> Result<Client> {
     Ok(db)
 }
 
-/// Highest mail number already checked in this folder. Starts again from 0 if the
-/// server renumbered the folder (uidvalidity changed); duplicates are skipped on save.
-pub fn last_uid(db: &mut Client, mailbox: &str, folder: &str, uidvalidity: u32) -> Result<u32> {
+/// Highest mail number already checked in this folder. None when the folder was never looked at,
+/// or when the server renumbered it (uidvalidity changed); duplicates are skipped on save.
+pub fn last_uid(db: &mut Client, mailbox: &str, folder: &str, uidvalidity: u32) -> Result<Option<u32>> {
     let row = db.query_opt(
         "SELECT last_uid FROM folder_state WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3",
         &[&mailbox, &folder, &i64::from(uidvalidity)],
     )?;
-    Ok(row.map_or(0, |r| r.get::<_, i64>(0) as u32))
+    Ok(row.map(|r| r.get::<_, i64>(0) as u32))
 }
 
 pub fn set_last_uid(db: &mut Client, mailbox: &str, folder: &str, uidvalidity: u32, uid: u32) -> Result<()> {
@@ -206,11 +206,11 @@ mod tests {
         assert_eq!(row.get::<_, String>(1), "enquiry");
         assert_eq!(row.get::<_, Vec<String>>(2), vec!["big.zip (too large)"]);
 
-        assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), 0);
+        assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), None);
         set_last_uid(&mut db, "test@local", "INBOX", 7, 42).unwrap();
-        assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), 42);
-        // folder renumbered by the server: start again from 0
-        assert_eq!(last_uid(&mut db, "test@local", "INBOX", 8).unwrap(), 0);
+        assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), Some(42));
+        // folder renumbered by the server: as if it was never looked at
+        assert_eq!(last_uid(&mut db, "test@local", "INBOX", 8).unwrap(), None);
 
         db.batch_execute(clear).unwrap();
     }

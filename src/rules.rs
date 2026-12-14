@@ -269,10 +269,13 @@ pub fn table_items(rows: &[Vec<String>]) -> Vec<Value> {
     let column = |header: &[String], words: &[&str]| header.iter().position(|cell| has(cell, words));
     for (at, header) in rows.iter().enumerate() {
         let Some(qty) = column(header, &["qty", "quantity", "qnty"]) else { continue };
-        // "Description" wins over "Item", which is often a serial or code column.
-        let name = column(header, &["description", "particular", "specification"]).or(column(header, &["material", "item", "product", "size"]));
+        // "Item Desc" wins over "Item"; and "Item Sno." or "Item Code" is a serial or code column, never the name.
+        let serial = |cell: &str| cell.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|word| ["sno", "sl", "sr", "no", "slno", "srno", "code"].contains(&word));
+        let name = column(header, &["desc", "particular", "specification"])
+            .or(header.iter().position(|cell| has(cell, &["material", "item", "product", "size"]) && !serial(cell)));
         let Some(name) = name.filter(|name| *name != qty) else { continue };
-        let unit = header.iter().position(|cell| has(cell, &["uom", "unit"]) && !has(cell, &["price", "rate", "qty", "quantity"]));
+        // "Qty Unit" is the unit column when another column holds the quantity.
+        let unit = (0..header.len()).find(|at| *at != qty && *at != name && has(&header[*at], &["uom", "unit"]) && !has(&header[*at], &["price", "rate"]));
         // "Qty (Mtr)" names the unit of the whole column.
         let header_unit = header[qty].split(|c: char| !c.is_ascii_alphabetic()).find(|word| unit_kind(word) != "other");
         let items: Vec<Value> = rows[at + 1..]
@@ -532,6 +535,17 @@ mod tests {
         let excel = Doc { file: crate::fetch::Attachment { filename: None, content_type: None, is_inline: false, data: Vec::new() }, text: Some(Ok(sheet.into())) };
         let found = items(Some(html), &[excel]);
         assert_eq!(found, [json!({"name": "AL-59 Moose", "quantity": 120.5, "unit": "km", "unit_as_written": "Kms"})]);
+
+        // Titles that all start with "Item": the description is the name, not the serial number, and "Qty Unit" is the unit.
+        let table = [["Item Sno.", "Item Desc", "Item Qty", "Qty Unit"], ["1", "1.1 KV cable 2cx6mm2 AL PVC.", "0.5", "Kilometre"], ["2", "ACSR Dog", "4", "Nos"]];
+        let rows: Vec<Vec<String>> = table.iter().map(|row| row.iter().map(|cell| cell.to_string()).collect()).collect();
+        assert_eq!(table_items(&rows), [
+            json!({"name": "1.1 KV cable 2cx6mm2 AL PVC.", "quantity": 0.5, "unit": "km", "unit_as_written": "Kilometre"}),
+            json!({"name": "ACSR Dog", "quantity": 4.0, "unit": "other", "unit_as_written": "Nos"}),
+        ]);
+        // Only a serial column and a quantity: there is no name to give, so no items.
+        let rows: Vec<Vec<String>> = [["Item No.", "Qty"], ["1", "5"]].iter().map(|row| row.iter().map(|cell| cell.to_string()).collect()).collect();
+        assert!(table_items(&rows).is_empty());
 
         // No table with a quantity column: nothing, so the item list is left to the LLM or a person.
         assert!(items(Some("<table><tr><td>Name</td><td>Phone</td></tr><tr><td>A</td><td>98300</td></tr></table>"), &[]).is_empty());

@@ -188,12 +188,31 @@ fn trash_folder(session: &mut Session) -> Result<String> {
         .ok_or_else(|| "no folder is marked as Trash on this mail server".into())
 }
 
+/// After which mail number a scan reads, given the mark saved for the folder. None = read nothing this time and
+/// begin with the mails that arrive from now on.
+fn resume_after(saved: Option<u32>, has_since: bool) -> Option<u32> {
+    match saved {
+        Some(last) => Some(last),
+        // First look at this folder: a `since` date asks for the mails from that date on.
+        None if has_since => Some(0),
+        // Without one the engine works in real time: the past is not read.
+        None => None,
+    }
+}
+
 fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Client) -> Result<usize> {
     let gmail = has_gmail_ids(session)?;
     // EXAMINE opens the folder read-only and BODY.PEEK does not mark mails as read.
     let info = session.examine(folder)?;
     let validity = info.uid_validity.ok_or("mail server did not report UIDVALIDITY")?;
-    let last = db::last_uid(db, &mb.address, folder, validity)?;
+    let Some(last) = resume_after(db::last_uid(db, &mb.address, folder, validity)?, mb.since.is_some()) else {
+        // shortcut: if the mail server renumbers a folder while the engine runs without `since`, this starts from "now" again
+        // and a mail that arrived since the last cycle is missed; set `since` to yesterday for one run if that ever happens
+        let newest = info.uid_next.ok_or("mail server did not report UIDNEXT")?.saturating_sub(1);
+        db::set_last_uid(db, &mb.address, folder, validity, newest)?;
+        println!("{} {folder}: no `since` date, so only mails that arrive from now on are read", mb.address);
+        return Ok(0);
+    };
 
     // config::load already checked the date, so a bad one cannot reach here.
     let since = mb.since.as_deref().and_then(crate::config::imap_date).map(|d| format!(" SINCE {d}")).unwrap_or_default();
@@ -232,6 +251,17 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_a_scan_starts() {
+        // A folder that was never looked at: with a `since` date it is read from its start (the search holds the date),
+        // without one nothing is read and only later mails count.
+        assert_eq!(resume_after(None, true), Some(0));
+        assert_eq!(resume_after(None, false), None);
+        // Once a mark is saved the scan goes on after it, with or without the date.
+        assert_eq!(resume_after(Some(42), true), Some(42));
+        assert_eq!(resume_after(Some(42), false), Some(42));
+    }
 
     #[test]
     fn sender_filter() {

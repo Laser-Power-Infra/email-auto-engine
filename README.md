@@ -114,7 +114,7 @@ Once, by hand, on the server:
      SMARTSHEET_API_TOKEN=<token>
      CLAUDE_API_KEY=<key, only if [analysis] is on in config.toml>
      ```
-   - `config.toml`: as on the development PC, with `since` set to the day the server starts, so it reads new mails only.
+   - `config.toml`: as on the development PC, but without the `since` line, so it reads only mails that arrive after its first start.
 3. Push to `main` (or re-run the workflow). The deploy job stops with a message while one of the two files is missing.
 
 | What | Command (in `D:/email-auto-engine`) |
@@ -145,7 +145,7 @@ Once, by hand, on the server:
   - The text of PDF and Excel files is taken out on this machine. A scanned PDF, Word and zip files are not read. What was not read, or only in part, is listed in `files_not_read`.
   - Without the LLM, or when a call fails, the row gets the problem `item list not read: …` and waits for a person.
 - **Cost:** only LLM calls cost money. The token numbers of all calls for one mail are added up in `emails.usage` (with `calls`), and the run prints the cost. With `daily_budget_usd` no call is made once the last 24 hours reached that amount. Set a spend limit in the Claude Console as well.
-- **Adding a sender later** (a new line in `senders`) only picks up mails that arrive after it. To also get older ones: `DELETE FROM folder_state WHERE mailbox = '…'`.
+- **Adding a sender later** (a new line in `senders`) only picks up mails that arrive after it. To also get older ones: set `since` to the date wanted, then `DELETE FROM folder_state WHERE mailbox = '…'`.
 - **`include_inbox = false`** on a mailbox reads only its Trash.
-- **`since`** on a mailbox limits the first read to mails from that date. Without it the whole Inbox (and Trash) is read once.
+- **Real time by default:** without `since`, the first start only notes where each folder ends; mails that were already there are never read, only the ones that arrive afterwards. **`since`** on a mailbox makes the first read start at that date instead.
 - **Reference No** of a proposed row: first 3 letters or digits of the party, the enquiry date as DDMMYYYY, the customer's mail time on a 12-hour clock (`VIK111220261024`). A portal tender uses its bid number.
