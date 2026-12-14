@@ -1,0 +1,7 @@
+/target
+.env
+config.toml
+# written by compare.ps1, holds customer data
+compare.csv
+compare-opus.csv
+.env.production

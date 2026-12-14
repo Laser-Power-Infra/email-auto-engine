@@ -1,0 +1,115 @@
+name: Build and Deploy email-auto-engine
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  test:
+    name: Unit tests (no database, no network)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # The two tests that need the real database and the real sheet are marked ignored and do not run here.
+      - run: cargo test --locked
+
+  build-and-push:
+    name: Build & Push Docker Image
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.vars.outputs.short_sha }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Extract Short Commit SHA
+        id: vars
+        run: echo "short_sha=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Convert Repo Owner to Lowercase (GHCR requirement)
+        id: repo_owner
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_OUTPUT
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          tags: |
+            ghcr.io/${{ steps.repo_owner.outputs.owner }}/email-auto-engine:latest
+            ghcr.io/${{ steps.repo_owner.outputs.owner }}/email-auto-engine:${{ steps.vars.outputs.short_sha }}
+
+  deploy:
+    name: Deploy to Server
+    needs: build-and-push
+    runs-on: self-hosted
+    steps:
+      - name: Checkout latest code
+        uses: actions/checkout@v4
+
+      - name: Check the files that are made once by hand on the server
+        shell: powershell
+        run: |
+          $missing = @('.env.production', 'config.toml') | Where-Object { -not (Test-Path "D:/email-auto-engine/$_") }
+          if ($missing) {
+              throw "D:/email-auto-engine/ has no $($missing -join ' and no '). See 'Run on the server' in README.md, then run this job again."
+          }
+
+      - name: Sync docker-compose.yml and the matching script
+        shell: powershell
+        run: |
+          Copy-Item -Path "docker-compose.prod.yml" -Destination "D:/email-auto-engine/docker-compose.yml" -Force
+          Copy-Item -Path "compare.ps1" -Destination "D:/email-auto-engine/compare.ps1" -Force
+          Write-Host "Synced docker-compose.yml and compare.ps1 to D:/email-auto-engine/"
+
+      - name: Pull and restart container
+        shell: powershell
+        working-directory: D:/email-auto-engine
+        env:
+          APP_VERSION: ${{ needs.build-and-push.outputs.short_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          docker compose pull email-auto-engine
+          docker compose up -d --no-deps email-auto-engine
+
+          # Keep the latest and the previous image, remove older ones.
+          $repo = "ghcr.io/laser-power-infra/email-auto-engine"
+          $allImages = docker images --filter "reference=$repo" --format "{{.ID}}" | Select-Object -Unique
+          $oldImages = $allImages | Select-Object -Skip 2
+          if ($oldImages) {
+              Write-Host "Cleaning up old images: $oldImages"
+              $oldImages | ForEach-Object { docker rmi -f $_ }
+          }
+          docker image prune -f
+
+      - name: Show that the engine started
+        shell: powershell
+        working-directory: D:/email-auto-engine
+        run: |
+          Start-Sleep -Seconds 45
+          docker compose logs --tail 30 email-auto-engine
+          $state = docker inspect -f "{{.State.Status}} restarts={{.RestartCount}}" email-auto-engine
+          Write-Host "container: $state"
+          if ($state -notlike "running*") { throw "the engine is not running: $state" }

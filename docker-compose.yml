@@ -1,0 +1,37 @@
+# Local run: Postgres plus the engine built from source.
+# shortcut: runs with the full Rust image and `cargo run`; write a slim Dockerfile when this goes to the server
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: email_engine
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d email_engine"]
+      interval: 3s
+      retries: 20
+
+  engine:
+    image: rust:1
+    working_dir: /app
+    command: cargo run --release
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db/email_engine
+    volumes:
+      - .:/app
+      - target:/app/target
+      - cargo:/usr/local/cargo/registry
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  target:
+  cargo:

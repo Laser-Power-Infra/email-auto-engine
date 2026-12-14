@@ -1,0 +1,51 @@
+# Copy this file to config.toml and fill it in. Passwords and keys go in .env, not here.
+
+poll_seconds = 120
+
+# One [[mailbox]] block per email id to read. Add or remove blocks freely.
+
+[[mailbox]]
+address       = "someone@gmail.com"
+host          = "imap.gmail.com"
+password_env  = "MAILBOX_A_PASSWORD"   # name of the line in .env that holds the app password
+include_trash = true                   # this mailbox is full, so also read its Trash
+# include_inbox = false                # add this to read only Trash
+since        = "2026-12-02"           # optional: mails older than this are not read
+# Mails from these senders are saved. To add one, add a line: one address, or "@domain" for a whole domain.
+# List your own staff by full address: a message they forward is read as the customer's enquiry.
+senders = [
+    "sales.person@laserpowerinfra.com",
+    "@customer.in",
+]
+
+[[mailbox]]
+address       = "someone@laserpowerinfra.com"
+host          = "imap.gmail.com"       # or your mail host's IMAP server
+password_env  = "MAILBOX_B_PASSWORD"
+include_trash = false
+senders       = ["sales.person@laserpowerinfra.com"]
+
+# The sales register. With this block, rules work out the register row each enquiry would become (party from the
+# register's own history, customer, date and subject from the forwarded message) and save it with the mail.
+# No LLM is used for that, and nothing is written to Smartsheet. Delete the block to only collect mails.
+[smartsheet]
+token_env     = "SMARTSHEET_API_TOKEN" # name of the line in .env that holds the Smartsheet token
+enquiry_sheet = 1234567890123456       # sheet id: in Smartsheet, File > Properties
+# category = value of the register's "Tender/ Purchase" column. A type that is not listed here gets no row.
+types = { purchase_enquiry = "Purchase", tender_enquiry = "Tender", laser_tender = "Laser Tender" }
+# Optional: "Create the docket" tender mails from this address get their row without an item list.
+# gem_sender = "tenders@yourcompany.com"
+
+# Optional LLM step, switched off here. Rules cannot fill every field (an item list in free text or in a PDF, the
+# party of a new customer, a contact without a signature). With this block an LLM is asked for those fields only:
+# first with the mail body alone, then with the attachments in parts, and it stops reading once the item list is found.
+# Without it such a row says what is missing and waits for a person.
+# To switch it on, remove the "# " in front of the lines below. To see what a backlog would cost first, run with --estimate.
+# Prices are for the model named here, in dollars per million tokens.
+# [analysis]
+# model            = "claude-haiku-5-5"   # the cheap model; claude-opus-5-5 reads better and costs 40 times more
+# api_key_env      = "ANTHROPIC_API_KEY"  # name of the line in .env that holds the Claude API key
+# usd_per_mtok_in  = 0.10
+# usd_per_mtok_out = 0.50
+# daily_budget_usd = 2.0                  # no LLM call once the last 24 hours cost this much; such rows are left for a person
+# max_chars_per_mail = 120000             # most attachment text read for one mail, in parts of 20,000 characters

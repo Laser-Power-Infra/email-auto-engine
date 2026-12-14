@@ -1,0 +1,6 @@
+target
+.git
+.github
+.env*
+config.toml
+compare*.csv

@@ -1,0 +1,29 @@
+# The server's compose file. GitHub Actions copies it to D:/email-auto-engine/docker-compose.yml on every deploy.
+# Next to it on the server (made once by hand, never in git): .env.production and config.toml.
+# The database is the server's shared postgres container on the infra network, database email_engine.
+services:
+  email-auto-engine:
+    image: ghcr.io/laser-power-infra/email-auto-engine:${APP_VERSION:-latest}
+    container_name: email-auto-engine
+
+    env_file:
+      - .env.production
+
+    volumes:
+      - ./config.toml:/app/config.toml:ro
+
+    restart: unless-stopped
+
+    # The console log is the dry run's result (the rows that would be written), so keep enough of it.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+    networks:
+      - infra
+
+networks:
+  infra:
+    external: true
