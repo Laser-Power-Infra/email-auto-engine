@@ -93,12 +93,24 @@ This reads the rows people made in the two sheets since that date, matches them 
 
 The server runs the same engine from an image that GitHub Actions builds (`.github/workflows/deploy.yml`): every push to `main` runs the unit tests, builds `ghcr.io/laser-power-infra/email-auto-engine`, and the server's self-hosted runner pulls it into `D:/email-auto-engine` (`docker-compose.prod.yml`). The heavy build never runs on a developer PC.
 
-It is a **dry run**: nothing is written to Smartsheet. For every mail that becomes a row, the console shows what would be written, one line per sheet row, with the sheets' own column titles:
+It is a **dry run**: nothing is written to Smartsheet. For every mail that becomes a row, the console shows what would be written: the register row with one sheet column per line, the item rows as a table (the item name last, so the columns stay in line). Only columns of the two sheets are shown, and a column the engine does not fill (the Docket No is Smartsheet's own number) stays empty.
 
 ```
-[mail 231] Sales Enquiry 3 | WRITE | Enquiry Date(MM-DD-YY)=12-07-26 | Party Name=… | Enquiry from Email id=… | Email Subject Line=… | Reference No=… | Tender/ Purchase=Purchase | Enquiry From Contact Person=… | Enquiry From Contact No.=…
-[mail 231] SALES ENQUIRY ITEM LIST ERP 11 | WRITE | DOCKET NO.=(docket of the row above) | PARTY ITEM NAME=… | QTY=2.500 | Unit=KMS
-[mail 231] NOTE | same thread as mail 198, which already has a row
+[mail 231] Sales Enquiry 3: WRITE
+    Docket No                   :
+    Enquiry Date(MM-DD-YY)      : 12-07-26
+    Party Name                  : VISHWANATH PROJECTS LIMITED
+    Enquiry from Email id       : purchase@example.in
+    Email Subject Line          : Requirement of LT cable
+    Reference No                : VIS071220261228
+    Tender/ Purchase            : Purchase
+    Enquiry From Contact Person : U. Meena
+    Enquiry From Contact No.    : 9830012345
+[mail 231] SALES ENQUIRY ITEM LIST ERP 11: 2 row(s)
+    DOCKET NO. |       QTY | Unit | PARTY ITEM NAME
+               |     2.500 | KMS  | 3C x 300 sqmm XLPE
+               |     4.000 |      | Joint kit   <- HOLD (quantity or unit not clear)
+[mail 231] NOTE: same thread as mail 198, which already has a row
 ```
 
 `WRITE` is a row that could go in as it is. `HOLD (reason)` is a row that could not: no party for a new customer, no reference number, an item without a clear quantity or unit, or an item list nobody read. The same rows are in `emails.entry_proposed`.
@@ -120,7 +132,7 @@ Once, by hand, on the server:
 | What | Command (in `D:/email-auto-engine`) |
 |---|---|
 | Watch it | `docker compose logs -f email-auto-engine` |
-| Only the rows it would write | `docker compose logs email-auto-engine \| Select-String "\| (WRITE\|HOLD)"` |
+| Only the row headers, with WRITE or HOLD | `docker compose logs email-auto-engine \| Select-String "\[mail "` |
 | Match with what people entered | `.\compare.ps1 -Since 2026-12-15 -DbContainer postgres -DbUser <user>` |
 | Stop / start | `docker compose stop email-auto-engine` / `docker compose up -d` |
 

@@ -184,46 +184,50 @@ pub fn proposed(analysis: &Value, kind: &str, parties: &[String], mail_time: Opt
     })
 }
 
-/// What a row (as `proposed` or `gem_row` made it) would put into the two sheets: one line per sheet row, with the
-/// sheets' own column titles. Nothing is written; in the dry run these lines are read next to what people entered.
+/// What a row (as `proposed` or `gem_row` made it) would put into the two sheets, laid out to be read on a console:
+/// the register row as one sheet column per line, the item rows as a table. Only columns of the sheets are shown,
+/// and a column the engine does not fill (the Docket No is Smartsheet's own number) stays empty.
+/// Nothing is written; in the dry run this is read next to what people entered.
 /// `WRITE` marks a row that could go in as it is, `HOLD` one that could not, with the reason.
 pub fn log_lines(mail_id: i64, row: &Value) -> Vec<String> {
     let enquiry = &row["enquiry"];
     let text = |value: &Value| value.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     let problems: Vec<&str> = row["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let status = |reasons: Vec<&str>| if reasons.is_empty() { "WRITE".to_string() } else { format!("HOLD ({})", reasons.join("; ")) };
     let stops_the_row = |problem: &&str| problem.starts_with("party not in the list") || problem.starts_with("no reference number");
+    let reasons: Vec<&str> = problems.iter().copied().filter(stops_the_row).collect();
+    let status = if reasons.is_empty() { "WRITE".to_string() } else { format!("HOLD ({})", reasons.join("; ")) };
     // The sheet's date column shows MM-DD-YY.
     let date = enquiry["enquiry_date"].as_str().and_then(|d| Some(format!("{}-{}-{}", d.get(5..7)?, d.get(8..10)?, d.get(2..4)?)));
 
-    let mut lines = vec![format!(
-        "[mail {mail_id}] Sales Enquiry 3 | {} | Enquiry Date(MM-DD-YY)={} | Party Name={} | Enquiry from Email id={} | Email Subject Line={} | \
-         Reference No={} | Tender/ Purchase={} | Enquiry From Contact Person={} | Enquiry From Contact No.={}",
-        status(problems.iter().copied().filter(stops_the_row).collect()),
-        date.unwrap_or_default(),
-        text(&enquiry["party"]),
-        text(&enquiry["email"]),
-        text(&enquiry["subject"]),
-        text(&enquiry["reference_no"]),
-        text(&enquiry["type"]),
-        text(&enquiry["contact_person"]),
-        text(&enquiry["contact_no"]),
-    )];
-    for item in row["items"].as_array().into_iter().flatten() {
-        // The Docket No is Smartsheet's own number, given when the register row is made.
-        let clear = !item["qty"].is_null() && !item["unit"].is_null();
-        lines.push(format!(
-            "[mail {mail_id}] SALES ENQUIRY ITEM LIST ERP 11 | {} | DOCKET NO.=(docket of the row above) | PARTY ITEM NAME={} | QTY={} | Unit={}",
-            status(if clear { Vec::new() } else { vec!["quantity or unit not clear"] }),
-            text(&item["name"]),
-            text(&item["qty"]),
-            text(&item["unit"]),
-        ));
+    let mut lines = vec![format!("[mail {mail_id}] Sales Enquiry 3: {status}")];
+    let columns = [
+        ("Docket No", String::new()),
+        ("Enquiry Date(MM-DD-YY)", date.unwrap_or_default()),
+        ("Party Name", text(&enquiry["party"])),
+        ("Enquiry from Email id", text(&enquiry["email"])),
+        ("Email Subject Line", text(&enquiry["subject"])),
+        ("Reference No", text(&enquiry["reference_no"])),
+        ("Tender/ Purchase", text(&enquiry["type"])),
+        ("Enquiry From Contact Person", text(&enquiry["contact_person"])),
+        ("Enquiry From Contact No.", text(&enquiry["contact_no"])),
+    ];
+    lines.extend(columns.iter().map(|(title, value)| format!("    {title:<27} : {value}").trim_end().to_string()));
+
+    let items: Vec<&Value> = row["items"].as_array().into_iter().flatten().collect();
+    if !items.is_empty() {
+        // The item name comes last, so the other columns stay in line however long a name is.
+        lines.push(format!("[mail {mail_id}] SALES ENQUIRY ITEM LIST ERP 11: {} row(s)", items.len()));
+        lines.push(format!("    {:<10} | {:>9} | {:<4} | PARTY ITEM NAME", "DOCKET NO.", "QTY", "Unit"));
+        for item in items {
+            let clear = !item["qty"].is_null() && !item["unit"].is_null();
+            let hold = if clear { "" } else { "   <- HOLD (quantity or unit not clear)" };
+            lines.push(format!("    {:<10} | {:>9} | {:<4} | {}{hold}", "", text(&item["qty"]), text(&item["unit"]), text(&item["name"])));
+        }
     }
     for problem in problems.iter().filter(|problem| !stops_the_row(*problem) && !problem.starts_with("item \"")) {
         match problem.starts_with("item list not read") {
-            true => lines.push(format!("[mail {mail_id}] SALES ENQUIRY ITEM LIST ERP 11 | HOLD ({problem})")),
-            false => lines.push(format!("[mail {mail_id}] NOTE | {problem}")),
+            true => lines.push(format!("[mail {mail_id}] SALES ENQUIRY ITEM LIST ERP 11: HOLD ({problem})")),
+            false => lines.push(format!("[mail {mail_id}] NOTE: {problem}")),
         }
     }
     lines
@@ -308,26 +312,38 @@ mod tests {
         let mut row = proposed(&analysis, "Purchase", &parties, None);
         row["problems"].as_array_mut().unwrap().push("same thread as mail 198, which already has a row".into());
         assert_eq!(log_lines(231, &row), [
-            "[mail 231] Sales Enquiry 3 | WRITE | Enquiry Date(MM-DD-YY)=12-07-26 | Party Name=ACME LTD | Enquiry from Email id=pur@acme.in | \
-             Email Subject Line=LT cable | Reference No=ACM071220260134 | Tender/ Purchase=Purchase | Enquiry From Contact Person=J Sahoo | \
-             Enquiry From Contact No.=9830012345",
-            "[mail 231] SALES ENQUIRY ITEM LIST ERP 11 | WRITE | DOCKET NO.=(docket of the row above) | PARTY ITEM NAME=33kV cable | QTY=2.600 | Unit=KMS",
-            "[mail 231] SALES ENQUIRY ITEM LIST ERP 11 | HOLD (quantity or unit not clear) | DOCKET NO.=(docket of the row above) | PARTY ITEM NAME=Joint kit | QTY=4.000 | Unit=",
-            "[mail 231] NOTE | same thread as mail 198, which already has a row",
+            "[mail 231] Sales Enquiry 3: WRITE",
+            "    Docket No                   :",
+            "    Enquiry Date(MM-DD-YY)      : 12-07-26",
+            "    Party Name                  : ACME LTD",
+            "    Enquiry from Email id       : pur@acme.in",
+            "    Email Subject Line          : LT cable",
+            "    Reference No                : ACM071220260134",
+            "    Tender/ Purchase            : Purchase",
+            "    Enquiry From Contact Person : J Sahoo",
+            "    Enquiry From Contact No.    : 9830012345",
+            "[mail 231] SALES ENQUIRY ITEM LIST ERP 11: 2 row(s)",
+            "    DOCKET NO. |       QTY | Unit | PARTY ITEM NAME",
+            "               |     2.600 | KMS  | 33kV cable",
+            "               |     4.000 |      | Joint kit   <- HOLD (quantity or unit not clear)",
+            "[mail 231] NOTE: same thread as mail 198, which already has a row",
         ]);
 
-        // A new customer and an unread item list: both sheets are on hold, each with its reason.
+        // A new customer and an unread item list: both sheets are on hold, each with its reason, and the party stays empty.
         let mut row = proposed(&json!({"entry": {"party_as_written": "buyer@new.in"}, "items": []}), "Tender", &parties, Some("2026-12-08 10:00"));
         row["problems"].as_array_mut().unwrap().push("item list not read: needs a person".into());
         let lines = log_lines(7, &row);
-        assert!(lines[0].starts_with("[mail 7] Sales Enquiry 3 | HOLD (party not in the list: buyer@new.in) | Enquiry Date(MM-DD-YY)=12-08-26 | Party Name= |"));
-        assert_eq!(lines[1], "[mail 7] SALES ENQUIRY ITEM LIST ERP 11 | HOLD (item list not read: needs a person)");
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "[mail 7] Sales Enquiry 3: HOLD (party not in the list: buyer@new.in)");
+        assert_eq!(lines[2..4], ["    Enquiry Date(MM-DD-YY)      : 12-08-26", "    Party Name                  :"]);
+        assert_eq!(lines[10], "[mail 7] SALES ENQUIRY ITEM LIST ERP 11: HOLD (item list not read: needs a person)");
+        assert_eq!(lines.len(), 11);
 
-        // A tender docket: one register row, no item rows.
+        // A tender docket: the register row only, no item table.
         let lines = log_lines(9, &gem_row("GEM/2026/B/8313646", "auto@us.com", Some("2026-12-04 10:00"), &["GOVERNMENT-E-MARKETPLACE (GEM)".to_string()]));
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("| WRITE | Enquiry Date(MM-DD-YY)=12-04-26 | Party Name=GOVERNMENT-E-MARKETPLACE (GEM) |") && lines[0].contains("Reference No=GEM/2026/B/8313646 | Tender/ Purchase=Laser Tender"));
+        assert_eq!(lines.len(), 10);
+        assert_eq!(lines[0], "[mail 9] Sales Enquiry 3: WRITE");
+        assert_eq!(lines[3], "    Party Name                  : GOVERNMENT-E-MARKETPLACE (GEM)");
+        assert_eq!(lines[6..8], ["    Reference No                : GEM/2026/B/8313646", "    Tender/ Purchase            : Laser Tender"]);
     }
 
     #[test]
