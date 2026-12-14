@@ -93,7 +93,7 @@ This reads the rows people made in the two sheets since that date, matches them 
 
 The server runs the same engine from an image that GitHub Actions builds (`.github/workflows/deploy.yml`): every push to `main` runs the unit tests, builds `ghcr.io/laser-power-infra/email-auto-engine`, and the server's self-hosted runner pulls it into `D:/email-auto-engine` (`docker-compose.prod.yml`). The heavy build never runs on a developer PC.
 
-It is a **dry run**: nothing is written to Smartsheet. For every mail that becomes a row, the console shows what would be written: the register row with one sheet column per line, the item rows as a table (the item name last, so the columns stay in line). Only columns of the two sheets are shown, and a column the engine does not fill (the Docket No is Smartsheet's own number) stays empty.
+It is a **dry run**: nothing is written to Smartsheet. For every mail that becomes a row, the console shows what the entry form would send: its fields, one per line, with the files it carries, and the item rows as a table (the item name last, so the columns stay in line). A field the engine does not fill (the Docket No is Smartsheet's own number, the UIC box stays unchecked) is left empty.
 
 ```
 [mail 231] Sales Enquiry 3: WRITE
@@ -103,15 +103,20 @@ It is a **dry run**: nothing is written to Smartsheet. For every mail that becom
     Enquiry from Email id       : purchase@example.in
     Email Subject Line          : Requirement of LT cable
     Reference No                : VIS071220261228
-    Tender/ Purchase            : Purchase
     Enquiry From Contact Person : U. Meena
     Enquiry From Contact No.    : 9830012345
+    Enquiry Forwarded To UIC    :
+    Attachments                 : Gmail - Fwd_ Requirement of LT cable.pdf
+                                  BOQ.xlsx
 [mail 231] SALES ENQUIRY ITEM LIST ERP 11: 2 row(s)
     DOCKET NO. |       QTY | Unit | PARTY ITEM NAME
                |     2.500 | KMS  | 3C x 300 sqmm XLPE
                |     4.000 |      | Joint kit   <- HOLD (quantity or unit not clear)
+[mail 231] NOTE: type by rules: Purchase (Tender/ Purchase is not a form field; marketing fills it later)
 [mail 231] NOTE: same thread as mail 198, which already has a row
 ```
+
+The files are what people attach with the form today: the mail itself as Gmail prints it to PDF (`Gmail - <subject>.pdf`, with `:` and `/` turned into `_`), then the mail's own attachments (pictures placed inside the body are left out). Only the names are shown and saved (`entry_proposed->'files'`); the PDF print itself is not made yet.
 
 `WRITE` is a row that could go in as it is. `HOLD (reason)` is a row that could not: no party for a new customer, no reference number, an item without a clear quantity or unit, or an item list nobody read. The same rows are in `emails.entry_proposed`.
 

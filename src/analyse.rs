@@ -373,6 +373,14 @@ fn fill(
     filled
 }
 
+/// The files the entry form carries with a row: the mail itself under the name Gmail gives its PDF print,
+/// then every attachment except pictures placed inside the body.
+fn form_files<'a>(mail: &Pending, attachments: impl Iterator<Item = &'a Attachment>) -> Value {
+    let inside_body = |file: &&Attachment| file.is_inline && file.content_type.as_deref().is_some_and(|kind| kind.starts_with("image/"));
+    let named = attachments.filter(|file| !inside_body(file)).filter_map(|file| file.filename.clone());
+    std::iter::once(crate::sheet::print_name(mail.subject.as_deref().unwrap_or(""))).chain(named).collect::<Vec<_>>().into()
+}
+
 /// The token numbers of one or more calls, in the form the API reports them, with the number of calls.
 fn usage_of(tokens: &[f64; 4], calls: usize) -> Value {
     let mut usage: Map<String, Value> = USAGE_KEYS.iter().zip(tokens).map(|(key, sum)| (key.to_string(), json!(*sum as u64))).collect();
@@ -409,7 +417,8 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
         // `kind` stays open for a mail without a forwarded message: only the LLM can say who the customer is.
         let (mut kind, mut answer) = match rules::read(&mail, sheet, &register, own) {
             Found::Enquiry { kind, answer } => (Some(kind), answer),
-            Found::Row { kind, row } => {
+            Found::Row { kind, mut row } => {
+                row["files"] = form_files(&mail, db::attachments(db, mail.id)?.iter());
                 let category = category(sheet, &kind);
                 if category.is_some() {
                     crate::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
@@ -518,6 +527,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
             .collect();
 
         let mut row = crate::sheet::proposed(&answer, &kind, &register.parties, mail.sent_local.as_deref());
+        row["files"] = form_files(&mail, docs.iter().map(|doc| &doc.file));
         let problems = row["problems"].as_array_mut().expect("proposed always writes the list");
         match (by["items"].as_str(), &filled.trouble) {
             (Some("nobody"), trouble) => problems.push(format!("item list not read: {}", trouble.as_deref().unwrap_or("needs a person")).into()),

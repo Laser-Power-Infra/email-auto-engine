@@ -184,9 +184,15 @@ pub fn proposed(analysis: &Value, kind: &str, parties: &[String], mail_time: Opt
     })
 }
 
-/// What a row (as `proposed` or `gem_row` made it) would put into the two sheets, laid out to be read on a console:
-/// the register row as one sheet column per line, the item rows as a table. Only columns of the sheets are shown,
-/// and a column the engine does not fill (the Docket No is Smartsheet's own number) stays empty.
+/// The name Gmail gives the PDF print of a mail, which people attach to the register row with the entry form:
+/// "Gmail - " and the subject, with the characters a file name cannot hold turned into "_".
+pub fn print_name(subject: &str) -> String {
+    format!("Gmail - {}.pdf", subject.trim().replace([':', '/', '\\', '?', '*', '"', '<', '>', '|'], "_"))
+}
+
+/// What a row (as `proposed` or `gem_row` made it, with its `files`) would put into the two sheets, laid out to be read
+/// on a console: the register row as the entry form sends it, one field per line with its files, and the item rows as
+/// a table. A field the engine does not fill (the Docket No is Smartsheet's own number) stays empty.
 /// Nothing is written; in the dry run this is read next to what people entered.
 /// `WRITE` marks a row that could go in as it is, `HOLD` one that could not, with the reason.
 pub fn log_lines(mail_id: i64, row: &Value) -> Vec<String> {
@@ -207,11 +213,16 @@ pub fn log_lines(mail_id: i64, row: &Value) -> Vec<String> {
         ("Enquiry from Email id", text(&enquiry["email"])),
         ("Email Subject Line", text(&enquiry["subject"])),
         ("Reference No", text(&enquiry["reference_no"])),
-        ("Tender/ Purchase", text(&enquiry["type"])),
         ("Enquiry From Contact Person", text(&enquiry["contact_person"])),
         ("Enquiry From Contact No.", text(&enquiry["contact_no"])),
+        // The form leaves this box unchecked.
+        ("Enquiry Forwarded To UIC", String::new()),
     ];
     lines.extend(columns.iter().map(|(title, value)| format!("    {title:<27} : {value}").trim_end().to_string()));
+    // The files the form carries, one per line under the first.
+    let files: Vec<String> = row["files"].as_array().into_iter().flatten().map(text).collect();
+    lines.push(format!("    {:<27} : {}", "Attachments", files.first().map_or("", String::as_str)).trim_end().to_string());
+    lines.extend(files.iter().skip(1).map(|file| format!("{:34}{file}", "")));
 
     let items: Vec<&Value> = row["items"].as_array().into_iter().flatten().collect();
     if !items.is_empty() {
@@ -224,6 +235,8 @@ pub fn log_lines(mail_id: i64, row: &Value) -> Vec<String> {
             lines.push(format!("    {:<10} | {:>9} | {:<4} | {}{hold}", "", text(&item["qty"]), text(&item["unit"]), text(&item["name"])));
         }
     }
+    // The form has no field for the type: the marketing team fills that column later.
+    lines.push(format!("[mail {mail_id}] NOTE: type by rules: {} (Tender/ Purchase is not a form field; marketing fills it later)", text(&enquiry["type"])));
     for problem in problems.iter().filter(|problem| !stops_the_row(*problem) && !problem.starts_with("item \"")) {
         match problem.starts_with("item list not read") {
             true => lines.push(format!("[mail {mail_id}] SALES ENQUIRY ITEM LIST ERP 11: HOLD ({problem})")),
@@ -311,6 +324,7 @@ mod tests {
         });
         let mut row = proposed(&analysis, "Purchase", &parties, None);
         row["problems"].as_array_mut().unwrap().push("same thread as mail 198, which already has a row".into());
+        row["files"] = json!([print_name("Fwd: LT cable"), "BOQ.xlsx"]);
         assert_eq!(log_lines(231, &row), [
             "[mail 231] Sales Enquiry 3: WRITE",
             "    Docket No                   :",
@@ -319,13 +333,16 @@ mod tests {
             "    Enquiry from Email id       : pur@acme.in",
             "    Email Subject Line          : LT cable",
             "    Reference No                : ACM071220260134",
-            "    Tender/ Purchase            : Purchase",
             "    Enquiry From Contact Person : J Sahoo",
             "    Enquiry From Contact No.    : 9830012345",
+            "    Enquiry Forwarded To UIC    :",
+            "    Attachments                 : Gmail - Fwd_ LT cable.pdf",
+            &format!("{:34}BOQ.xlsx", ""),
             "[mail 231] SALES ENQUIRY ITEM LIST ERP 11: 2 row(s)",
             "    DOCKET NO. |       QTY | Unit | PARTY ITEM NAME",
             "               |     2.600 | KMS  | 33kV cable",
             "               |     4.000 |      | Joint kit   <- HOLD (quantity or unit not clear)",
+            "[mail 231] NOTE: type by rules: Purchase (Tender/ Purchase is not a form field; marketing fills it later)",
             "[mail 231] NOTE: same thread as mail 198, which already has a row",
         ]);
 
@@ -335,15 +352,23 @@ mod tests {
         let lines = log_lines(7, &row);
         assert_eq!(lines[0], "[mail 7] Sales Enquiry 3: HOLD (party not in the list: buyer@new.in)");
         assert_eq!(lines[2..4], ["    Enquiry Date(MM-DD-YY)      : 12-08-26", "    Party Name                  :"]);
-        assert_eq!(lines[10], "[mail 7] SALES ENQUIRY ITEM LIST ERP 11: HOLD (item list not read: needs a person)");
-        assert_eq!(lines.len(), 11);
+        // No file list was given: the field is there and empty.
+        assert_eq!(lines[10], "    Attachments                 :");
+        assert!(lines[11].starts_with("[mail 7] NOTE: type by rules: Tender ("));
+        assert_eq!(lines[12], "[mail 7] SALES ENQUIRY ITEM LIST ERP 11: HOLD (item list not read: needs a person)");
+        assert_eq!(lines.len(), 13);
 
         // A tender docket: the register row only, no item table.
         let lines = log_lines(9, &gem_row("GEM/2026/B/8313646", "auto@us.com", Some("2026-12-04 10:00"), &["GOVERNMENT-E-MARKETPLACE (GEM)".to_string()]));
-        assert_eq!(lines.len(), 10);
+        assert_eq!(lines.len(), 12);
         assert_eq!(lines[0], "[mail 9] Sales Enquiry 3: WRITE");
         assert_eq!(lines[3], "    Party Name                  : GOVERNMENT-E-MARKETPLACE (GEM)");
-        assert_eq!(lines[6..8], ["    Reference No                : GEM/2026/B/8313646", "    Tender/ Purchase            : Laser Tender"]);
+        assert_eq!(lines[6], "    Reference No                : GEM/2026/B/8313646");
+        assert!(lines[11].starts_with("[mail 9] NOTE: type by rules: Laser Tender ("));
+
+        // The print of the mail is named as Gmail names it (real names from the sheet).
+        assert_eq!(print_name("Fwd: Enquiry of cable at Dhanbad"), "Gmail - Fwd_ Enquiry of cable at Dhanbad.pdf");
+        assert_eq!(print_name(" Fwd: Offer for 400 KV D/C Line? "), "Gmail - Fwd_ Offer for 400 KV D_C Line_.pdf");
     }
 
     #[test]

@@ -23,6 +23,8 @@ $sinceUtc = $Since.AddHours(-5.5).ToString('s')   # rows are stamped in UTC, the
 
 function Squash($text) { ([string]$text -replace '\s+', ' ').Trim() }
 # Subjects are compared without "Fwd:", case, spaces and punctuation.
+# File names are compared without case, punctuation and extension.
+function FileKey($name) { (([string]$name).ToLower() -replace '\.[a-z0-9]{2,5}$', '') -replace '[^a-z0-9]', '' }
 function Key($text) { (([string]$text).ToLower() -replace '^(\s*(fwd?|re)\s*:)+', '') -replace '[^a-z0-9]', '' }
 
 # Rows of one sheet made since the date. $want: our name -> start of the column title.
@@ -46,6 +48,7 @@ function Read-Sheet($sheet, $want) {
             foreach ($c in $row.cells) { $cells[[string]$c.columnId] = if ($null -ne $c.displayValue) { $c.displayValue } else { $c.value } }
             $o = [ordered]@{}
             foreach ($k in $want.Keys) { $o[$k] = $cells[$id[$k]] }
+            $o['rowId'] = $row.id
             [pscustomobject]$o
         }
     } while ($page * 500 -lt $got.totalRowCount)
@@ -104,6 +107,15 @@ function New-Row($result, $mail, $entry) {
     $row.our_qty = if ($mail.p) { [math]::Round($ourQty, 3) } else { $null }
     $row.sheet_qty = if ($entry) { [math]::Round([double]$itemsOf[$entry.docket].qty, 3) } else { $null }
     $row.problems = @($mail.p.problems) -join '; '
+    # The files: what we would attach against what is on the staff's row (one read per matched row).
+    $ourFiles = if ($mail.p.files) { @($mail.p.files) } else { @() }
+    $sheetFiles = @()
+    if ($mail.p -and $entry) { $sheetFiles = @((Invoke-RestMethod "$api/sheets/$EnquirySheet/rows/$($entry.rowId)/attachments?pageSize=100" -Headers $headers).data | ForEach-Object { $_.name }) }
+    $ourKeys = @($ourFiles | ForEach-Object { FileKey $_ }); $sheetKeys = @($sheetFiles | ForEach-Object { FileKey $_ })
+    $row.our_files = $ourFiles -join '; '
+    $row.sheet_files = $sheetFiles -join '; '
+    $row.files_missing_on_sheet = @($ourFiles | Where-Object { $sheetKeys -notcontains (FileKey $_) }) -join '; '
+    $row.files_only_on_sheet = @($sheetFiles | Where-Object { $ourKeys -notcontains (FileKey $_) }) -join '; '
     [pscustomobject]$row
 }
 
@@ -140,6 +152,13 @@ if ($both) {
     "Of the $($withItems.Count) whose entry has items in the item sheet:"
     '  same item count  {0}' -f @($withItems | Where-Object { $_.our_items -eq $_.sheet_items }).Count
     '  same total KMS   {0}' -f @($withItems | Where-Object { [math]::Abs($_.our_qty - $_.sheet_qty) -lt 0.01 }).Count
+    $listed = @($both | Where-Object { $_.our_files })
+    "Files, of the $($listed.Count) in both for which we list files:"
+    '  staff row carries a Gmail print        {0}' -f @($listed | Where-Object { $_.sheet_files -like '*Gmail - *' }).Count
+    '  our print name is on the staff row     {0}' -f @($listed | Where-Object { $_.files_missing_on_sheet -notlike '*Gmail - *' }).Count
+    $attached = @($listed | Where-Object { $_.our_files -like '*; *' })
+    '  mails with attachments                 {0}' -f $attached.Count
+    '  every file of ours is on the staff row {0}' -f @($attached | Where-Object { -not $_.files_missing_on_sheet }).Count
 }
 'Entries without mail, by type and account holder:'
 $report | Where-Object { $_.result -eq 'entry without mail' } | Group-Object sheet_type, account_holder | Sort-Object Count -Descending |
