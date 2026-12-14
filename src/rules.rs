@@ -21,6 +21,8 @@ pub struct Forward {
     pub text_at: usize,
 }
 
+
+
 /// The body without reply quote marks ("> "), so a forward inside a reply reads like any other.
 pub fn unquote(body: &str) -> String {
     body.lines().map(|line| line.trim_start_matches(['>', ' '])).collect::<Vec<_>>().join("\n")
