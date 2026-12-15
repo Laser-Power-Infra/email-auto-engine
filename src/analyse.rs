@@ -397,6 +397,10 @@ fn usage_of(tokens: &[f64; 4], calls: usize) -> Value {
 /// `llm` is asked for the fields the rules did not find; without it such a row is marked for a person.
 /// `own` are the mail domains of our own people.
 pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut postgres::Client) -> Result<usize> {
+    // A mail that already killed the engine three times is set aside, so the mails behind it are worked on.
+    for (id, subject) in db::give_up(db)? {
+        println!("[mail {id}] no register row: the engine failed on this mail 3 times, it needs a person | {}", subject.as_deref().unwrap_or("(no subject)"));
+    }
     let waiting = db::pending(db, MAILS_PER_CYCLE)?;
     if waiting.is_empty() {
         return Ok(0);
@@ -419,6 +423,9 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
     let mut service_down = None;
     let other = json!({"category": "other"}).to_string();
     for mail in waiting {
+        // Counted before anything of the mail is read: a file that kills the program (catch_unwind does not stop
+        // a stack overflow or running out of memory) must not be first in line again after every restart.
+        db::tries(db, mail.id, 1)?;
         // `kind` stays open for a mail without a forwarded message: only the LLM can say who the customer is.
         let (mut kind, mut answer) = match rules::read(&mail, sheet, &register, own) {
             Found::Enquiry { kind, answer } => (Some(kind), answer),
@@ -466,6 +473,8 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
         let mut usage = None;
         if let (Some((cfg, api_key)), false) = (llm, wanted.is_empty()) {
             if service_down.is_some() {
+                // Waiting for the LLM is not the mail's fault: it gets its try back.
+                db::tries(db, mail.id, -1)?;
                 continue;
             }
             let (mut used, mut asked, mut model) = ([0.0; 4], 0, cfg.model.clone());
@@ -493,6 +502,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
             if let Some(e) = filled.service.take() {
                 // This mail and later ones that need the LLM stay waiting; mails the rules finish alone still go on.
                 service_down = Some(e);
+                db::tries(db, mail.id, -1)?;
                 continue;
             }
             usage = (asked > 0).then(|| (usage_of(&used, asked).to_string(), model));

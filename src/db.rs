@@ -181,6 +181,24 @@ pub fn pending(db: &mut Client, limit: i64) -> Result<Vec<Pending>> {
         .collect())
 }
 
+/// Counts the tries at a mail: +1 before work on it starts, -1 when it only has to wait for the LLM.
+/// A mail that kills the program never gives its try back, so `give_up` finds it after the restarts.
+pub fn tries(db: &mut Client, email_id: i64, change: i32) -> Result<()> {
+    db.execute("UPDATE emails SET attempts = attempts + $2 WHERE id = $1", &[&email_id, &change])?;
+    Ok(())
+}
+
+/// Sets aside the waiting mails the engine already failed on 3 times, so one bad mail cannot hold up the others for good.
+/// Returns them as (id, subject), each only once.
+pub fn give_up(db: &mut Client) -> Result<Vec<(i64, Option<String>)>> {
+    let rows = db.query(
+        "UPDATE emails SET status = 'failed', error = 'the engine failed on this mail 3 times'
+         WHERE status = 'pending' AND attempts >= 3 RETURNING id, subject",
+        &[],
+    )?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+}
+
 pub fn attachments(db: &mut Client, email_id: i64) -> Result<Vec<Attachment>> {
     let rows = db.query(
         "SELECT filename, content_type, is_inline, data FROM attachments WHERE email_id = $1 ORDER BY id",
@@ -326,6 +344,21 @@ mod tests {
         // Without a register row anywhere in the thread, the same file is not served.
         db.execute("UPDATE emails SET entry_proposed = NULL WHERE id = $1", &[&waiting[0].id]).unwrap();
         assert!(feed_file(&mut db, listed[0].id).unwrap().is_none());
+
+        // A mail the engine keeps failing on: a wait for the LLM gives its try back, the third real try sets it aside, once.
+        let reply_id = waiting[1].id;
+        let still_waits = |db: &mut Client| pending(db, i64::MAX).unwrap().iter().any(|p| p.id == reply_id);
+        for change in [1, 1, 1, -1] {
+            tries(&mut db, reply_id, change).unwrap();
+        }
+        assert!(!give_up(&mut db).unwrap().iter().any(|(id, _)| *id == reply_id));
+        assert!(still_waits(&mut db));
+        tries(&mut db, reply_id, 1).unwrap();
+        assert!(give_up(&mut db).unwrap().iter().any(|(id, _)| *id == reply_id));
+        assert!(!still_waits(&mut db));
+        let status: String = db.query_one("SELECT status FROM emails WHERE id = $1", &[&reply_id]).unwrap().get(0);
+        assert_eq!(status, "failed");
+        assert!(give_up(&mut db).unwrap().is_empty());
 
         assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), None);
         set_last_uid(&mut db, "test@local", "INBOX", 7, 42).unwrap();
