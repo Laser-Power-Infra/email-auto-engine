@@ -86,7 +86,8 @@ fn cycle(cfg: &config::Config) -> bool {
     let mut ok = true;
     for mb in &cfg.mailbox {
         match fetch::run(mb, &mut db) {
-            Ok(saved) => println!("{}: {saved} new mail(s) saved", mb.address),
+            // fetch prints what arrived in each folder, and why each mail was saved or not.
+            Ok(_) => {}
             Err(e) => {
                 eprintln!("{}: {}", mb.address, full(e.as_ref()));
                 ok = false;
@@ -95,7 +96,9 @@ fn cycle(cfg: &config::Config) -> bool {
     }
     if let Some(sheet) = &cfg.smartsheet {
         match analyse::run(cfg.analysis.as_ref(), sheet, &config::own_domains(cfg), &mut db) {
-            Ok(done) => println!("register rows: {done} mail(s) done"),
+            // Nothing waiting is not news: the mail lines above already say why.
+            Ok(0) => {}
+            Ok(done) => println!("[{}] register rows: {done} mail(s) done", fetch::now()),
             Err(e) => {
                 eprintln!("register rows: {}", full(e.as_ref()));
                 ok = false;

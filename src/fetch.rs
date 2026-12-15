@@ -210,33 +210,37 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
         // and a mail that arrived since the last cycle is missed; set `since` to yesterday for one run if that ever happens
         let newest = info.uid_next.ok_or("mail server did not report UIDNEXT")?.saturating_sub(1);
         db::set_last_uid(db, &mb.address, folder, validity, newest)?;
-        println!("{} {folder}: no `since` date, so only mails that arrive from now on are read", mb.address);
+        println!("[{}] {} {folder}: first check and no `since` date, so only mails that arrive from now on are read", now(), mb.address);
         return Ok(0);
     };
 
     // config::load already checked the date, so a bad one cannot reach here.
     let since = mb.since.as_deref().and_then(crate::config::imap_date).map(|d| format!(" SINCE {d}")).unwrap_or_default();
+    // "n:*" always returns the newest mail, even one older than n.
+    let mut after_mark = |query: String| session.uid_search(query).map(|found| found.into_iter().filter(|uid| *uid > last).collect::<Vec<_>>());
+    // Every mail that arrived, from any sender: the log names the ones that are not saved.
+    let mut arrived: BTreeSet<u32> = after_mark(format!("UID {}:*{since}", last + 1))?.into_iter().collect();
     let mut uids = BTreeSet::new();
     for sender in &mb.senders {
-        let query = format!("UID {}:* FROM \"{}\"{since}", last + 1, sender.trim_start_matches('@'));
-        // "n:*" always returns the newest mail, even one older than n.
-        uids.extend(session.uid_search(query)?.into_iter().filter(|uid| *uid > last));
+        uids.extend(after_mark(format!("UID {}:* FROM \"{}\"{since}", last + 1, sender.trim_start_matches('@')))?);
     }
+    arrived.extend(&uids);
 
     let thread_ids = if gmail && !uids.is_empty() { fetch_gmail_thread_ids(mb, folder, &uids)? } else { HashMap::new() };
+    let mut lines = Vec::new();
     let mut saved = 0;
     for uid in &uids {
-        let fetched = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")?;
-        let Some(raw) = fetched.iter().find_map(|f| f.body()) else { continue };
+        let fetched = session.uid_fetch(uid.to_string(), "(UID INTERNALDATE BODY.PEEK[])")?;
+        let Some((raw, at)) = fetched.iter().find_map(|f| Some((f.body()?, arrival(f)))) else { continue };
         match parse(raw) {
             // The server search matches loosely, so check the real From address here.
             Some(mut mail) if sender_allowed(&mail.sender, &mb.senders) => {
                 mail.thread_id = thread_ids.get(uid).cloned().or(mail.thread_id);
-                if db::save(db, &mb.address, folder, &mail, raw)? {
-                    saved += 1;
-                }
+                let fresh = db::save(db, &mb.address, folder, &mail, raw)?;
+                saved += usize::from(fresh);
+                lines.push(log_line(at, if fresh { "saved" } else { "not saved, it is already in the database" }, &mail));
             }
-            Some(_) => {}
+            Some(mail) => lines.push(log_line(at, NOT_LISTED, &mail)),
             None => eprintln!("{} {folder} mail {uid}: could not be read, skipped", mb.address),
         }
     }
@@ -245,7 +249,52 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
     // uid_next was read before the search, so a mail arriving meanwhile is seen next time.
     let newest = info.uid_next.map_or(uids.last().copied().unwrap_or(last), |next| next - 1);
     db::set_last_uid(db, &mb.address, folder, validity, newest.max(last))?;
+
+    // The log: what arrived and, for every mail, why it was saved or not.
+    if arrived.is_empty() {
+        let newest = db::newest_saved(db, &mb.address)?.map_or(String::from("no mail is saved yet"), |at| format!("newest saved mail: {at}"));
+        println!("[{}] {} {folder}: no mail arrived since the last check ({newest})", now(), mb.address);
+        return Ok(0);
+    }
+    println!("[{}] {} {folder}: {} mail(s) arrived since the last check, {saved} saved", now(), mb.address, arrived.len());
+    lines.iter().for_each(|line| println!("{line}"));
+    // The rest came from other senders. Only their headers are read, after the mark is saved, so the log can never hold up a mail.
+    let others: Vec<u32> = arrived.difference(&uids).copied().collect();
+    for uid in others.iter().take(OTHERS_SHOWN) {
+        let fetched = session.uid_fetch(uid.to_string(), "(UID INTERNALDATE BODY.PEEK[HEADER])")?;
+        if let Some((mail, at)) = fetched.iter().find_map(|f| Some((parse(f.header()?)?, arrival(f)))) {
+            println!("{}", log_line(at, NOT_LISTED, &mail));
+        }
+    }
+    if others.len() > OTHERS_SHOWN {
+        println!("    and {} more, {NOT_LISTED}", others.len() - OTHERS_SHOWN);
+    }
     Ok(saved)
+}
+
+const NOT_LISTED: &str = "not saved, the sender is not on the `senders` list";
+/// A first run with a `since` date meets every old mail of the folder; the log names only this many of the unlisted ones.
+const OTHERS_SHOWN: usize = 10;
+
+/// When the mail reached the mailbox, as seconds since 1970.
+fn arrival(fetch: &imap::types::Fetch) -> Option<i64> {
+    fetch.internal_date().map(|at| at.timestamp())
+}
+
+fn log_line(at: Option<i64>, what: &str, mail: &Parsed) -> String {
+    format!("    {}  {what}: {} | {}", at.map_or(String::from("(no time) "), clock), mail.sender, mail.subject.as_deref().unwrap_or("(no subject)"))
+}
+
+/// "MM-DD HH:MM" on the office clock.
+// shortcut: the office is in India (+05:30), as in db::pending; make both one config value if a mailbox in another time zone is added
+fn clock(unix: i64) -> String {
+    let t = mail_parser::DateTime::from_timestamp(unix + 19_800);
+    format!("{:02}-{:02} {:02}:{:02}", t.month, t.day, t.hour, t.minute)
+}
+
+/// The time of a log line.
+pub fn now() -> String {
+    clock(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
 }
 
 #[cfg(test)]
@@ -261,6 +310,16 @@ mod tests {
         // Once a mark is saved the scan goes on after it, with or without the date.
         assert_eq!(resume_after(Some(42), true), Some(42));
         assert_eq!(resume_after(Some(42), false), Some(42));
+    }
+
+    #[test]
+    fn log_shows_office_time_and_reason() {
+        // 2026-12-10 05:00 UTC is 10:30 in the office.
+        assert_eq!(clock(1796878800), "12-10 10:30");
+        // Past midnight in the office while it is still the day before in UTC.
+        assert_eq!(clock(1796878800 + 14 * 3600), "12-11 00:30");
+        let mail = parse(b"From: a@b.com\r\nSubject: Price list\r\n\r\n").unwrap();
+        assert_eq!(log_line(Some(1796878800), NOT_LISTED, &mail), "    12-10 10:30  not saved, the sender is not on the `senders` list: a@b.com | Price list");
     }
 
     #[test]

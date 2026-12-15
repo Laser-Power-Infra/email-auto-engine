@@ -252,6 +252,11 @@ fn secret(name: &str) -> Result<String> {
     std::env::var(name).map_err(|_| format!("{name} is not set (put it in .env)").into())
 }
 
+/// A saved mail that gets no register row still gets its line, so none vanishes from the log without a reason.
+fn log_no_row(mail: &db::Pending) {
+    println!("[mail {}] no register row: it is not an enquiry or tender mail | {}", mail.id, mail.subject.as_deref().unwrap_or("(no subject)"));
+}
+
 /// The category of a register type, as `[smartsheet] types` names it. A type that is not listed gets no row.
 fn category(sheet: &Smartsheet, kind: &str) -> Option<String> {
     sheet.types.iter().find(|(_, listed)| listed.as_str() == kind).map(|(category, _)| category.clone())
@@ -422,6 +427,8 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
                 let category = category(sheet, &kind);
                 if category.is_some() {
                     crate::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
+                } else {
+                    log_no_row(&mail);
                 }
                 let row = category.is_some().then(|| row.to_string());
                 let category = category.unwrap_or("other".into());
@@ -433,6 +440,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
             Found::Other => (Some(String::new()), Value::Null),
         };
         if kind.as_ref().is_some_and(|kind| category(sheet, kind).is_none()) {
+            log_no_row(&mail);
             db::save_analysis(db, mail.id, "other", &other, &[], None, None)?;
             done += 1;
             continue;
@@ -511,6 +519,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
         }
         let category = kind.as_ref().and_then(|kind| category(sheet, kind));
         let (Some(kind), Some(category)) = (kind, category) else {
+            log_no_row(&mail);
             db::save_analysis(db, mail.id, "other", &other, &filled.not_read, None, usage)?;
             done += 1;
             continue;
