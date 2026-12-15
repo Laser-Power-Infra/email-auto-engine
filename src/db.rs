@@ -4,10 +4,101 @@ use postgres::{Client, NoTls};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub fn connect(url: &str) -> Result<Client> {
-    // shortcut: no TLS to Postgres, fine for a local or internal database; add postgres-native-tls for a remote one
-    let mut db = Client::connect(url, NoTls)?;
+    let mut db = open(url)?;
     db.batch_execute(include_str!("../schema.sql"))?;
     Ok(db)
+}
+
+/// A connection that leaves the tables as they are: the GTP feed only reads, and the engine's own cycle keeps them up to date.
+pub fn open(url: &str) -> Result<Client> {
+    // shortcut: no TLS to Postgres, fine for a local or internal database; add postgres-native-tls for a remote one
+    Ok(Client::connect(url, NoTls)?)
+}
+
+/// One mail of a docket, as the GTP feed gives it out.
+pub struct FeedMail {
+    pub id: i64,
+    pub thread_id: Option<String>,
+    pub subject: Option<String>,
+    /// "YYYY-MM-DD HH:MM:SS" on the office clock.
+    pub date: Option<String>,
+    pub sender: String,
+    pub body_text: Option<String>,
+    /// How sure the link between the docket's register row and this mail's thread is: "high", "medium" or "low".
+    pub confidence: &'static str,
+}
+
+/// The mails of the docket whose register row is `row`: the mail the row was made from, and every other saved mail
+/// of its thread, oldest first. The mail is found the way compare.ps1 does it, best rule first:
+/// 1 same Reference No, 2 same subject and customer address, 3 same subject, 4 same customer address and enquiry date.
+pub fn docket_mails(db: &mut Client, row: &crate::sheet::DocketRow) -> Result<Vec<FeedMail>> {
+    // Subjects are compared without "Fwd:", case, spaces and punctuation.
+    let key = |text: &str| format!(r"regexp_replace(regexp_replace(lower({text}), '^(\s*(fwd?|re)\s*:)+', ''), '[^a-z0-9]', '', 'g')");
+    let sql = format!(
+        "WITH hit AS (
+             SELECT id, mailbox, thread_id,
+                    CASE WHEN $1::text <> '' AND upper(p->>'reference_no') = upper($1::text) THEN 1
+                         WHEN {row_key} <> '' AND {mail_key} = {row_key} AND lower(p->>'email') = lower($3::text) THEN 2
+                         WHEN {row_key} <> '' AND {mail_key} = {row_key} THEN 3
+                         WHEN $3::text LIKE '%@%' AND $4::text <> '' AND lower(p->>'email') = lower($3::text)
+                              AND left(p->>'enquiry_date', 10) = left($4::text, 10) THEN 4
+                    END AS rule
+             FROM (SELECT id, mailbox, thread_id, entry_proposed->'enquiry' AS p FROM emails WHERE entry_proposed IS NOT NULL) m
+         ), best AS (SELECT * FROM hit WHERE rule = (SELECT min(rule) FROM hit))
+         SELECT e.id, e.thread_id, e.subject, to_char(e.sent_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI:SS'),
+                e.sender, e.body_text, (SELECT min(rule) FROM hit)
+         FROM emails e
+         WHERE EXISTS (SELECT 1 FROM best b WHERE b.id = e.id OR (e.thread_id IS NOT NULL AND b.mailbox = e.mailbox AND b.thread_id = e.thread_id))
+         ORDER BY e.sent_at NULLS LAST, e.id LIMIT 100",
+        row_key = key("$2::text"),
+        mail_key = key("p->>'subject'"),
+    );
+    let rows = db.query(sql.as_str(), &[&row.reference_no, &row.subject, &row.email, &row.enquiry_date])?;
+    Ok(rows
+        .iter()
+        .map(|r| FeedMail {
+            id: r.get(0),
+            thread_id: r.get(1),
+            subject: r.get(2),
+            date: r.get(3),
+            sender: r.get(4),
+            body_text: r.get(5),
+            confidence: match r.get::<_, i32>(6) {
+                1 | 2 => "high",
+                3 => "medium",
+                _ => "low",
+            },
+        })
+        .collect())
+}
+
+/// A file of a mail, for the GTP feed's list.
+pub struct FeedFile {
+    pub id: i64,
+    pub email_id: i64,
+    pub name: String,
+    pub size: i32,
+}
+
+/// Pictures placed inside the body are almost always logos, so the feed leaves them out, as the entry form's file list does.
+const A_REAL_FILE: &str = "a.filename IS NOT NULL AND NOT (a.is_inline AND coalesce(a.content_type, '') LIKE 'image/%')";
+
+pub fn feed_files(db: &mut Client, email_ids: &[i64]) -> Result<Vec<FeedFile>> {
+    let sql = format!("SELECT a.id, a.email_id, a.filename, a.size_bytes FROM attachments a WHERE a.email_id = ANY($1) AND {A_REAL_FILE} ORDER BY a.email_id, a.id");
+    let rows = db.query(sql.as_str(), &[&email_ids])?;
+    Ok(rows.iter().map(|r| FeedFile { id: r.get(0), email_id: r.get(1), name: r.get(2), size: r.get(3) }).collect())
+}
+
+/// One attachment as (name, type, content), only when its mail's thread has a register row: the feed never serves
+/// a file of a mail that is no enquiry.
+pub fn feed_file(db: &mut Client, id: i64) -> Result<Option<(String, Option<String>, Vec<u8>)>> {
+    let sql = format!(
+        "SELECT a.filename, a.content_type, a.data FROM attachments a JOIN emails e ON e.id = a.email_id
+         WHERE a.id = $1 AND {A_REAL_FILE}
+           AND EXISTS (SELECT 1 FROM emails r WHERE r.entry_proposed IS NOT NULL
+                       AND (r.id = e.id OR (e.thread_id IS NOT NULL AND r.mailbox = e.mailbox AND r.thread_id = e.thread_id)))"
+    );
+    Ok(db.query_opt(sql.as_str(), &[&id])?.map(|r| (r.get(0), r.get(1), r.get(2))))
 }
 
 /// Highest mail number already checked in this folder. None when the folder was never looked at,
@@ -185,7 +276,8 @@ mod tests {
         assert_eq!(rows[0].get::<_, String>(4), "2026-12-10 05:00");
 
         // Oldest pending first; the reply carries its attachment.
-        let waiting: Vec<Pending> = pending(&mut db, 100).unwrap().into_iter().filter(|p| p.mailbox == "test@local").collect();
+        // No limit: a development database can hold more than a hundred real mails that wait.
+        let waiting: Vec<Pending> = pending(&mut db, i64::MAX).unwrap().into_iter().filter(|p| p.mailbox == "test@local").collect();
         assert_eq!(waiting.len(), 2);
         let files = attachments(&mut db, waiting[1].id).unwrap();
         assert_eq!(files.len(), 1);
@@ -211,6 +303,29 @@ mod tests {
         assert_eq!(row.get::<_, String>(0), "analysed");
         assert_eq!(row.get::<_, String>(1), "enquiry");
         assert_eq!(row.get::<_, Vec<String>>(2), vec!["big.zip (too large)"]);
+
+        // The GTP feed: the docket's register row leads to the first mail, and its thread brings the reply along, oldest first.
+        let proposed = r#"{"enquiry": {"reference_no": "ZZQ101220261030", "subject": "Fwd: Zzqx test enquiry", "email": "buyer@zzqx-test.invalid", "enquiry_date": "2026-12-10"}}"#;
+        db.execute("UPDATE emails SET entry_proposed = ($2::text)::jsonb WHERE id = $1", &[&waiting[0].id, &proposed]).unwrap();
+        let row = |reference_no: &str, subject: &str, email: &str, enquiry_date: &str| crate::sheet::DocketRow {
+            reference_no: reference_no.into(), subject: subject.into(), email: email.into(), enquiry_date: enquiry_date.into(),
+        };
+        let mut found = |row: crate::sheet::DocketRow| docket_mails(&mut db, &row).unwrap();
+        let by_reference = found(row("zzq101220261030", "", "", ""));
+        assert_eq!(by_reference.iter().map(|m| m.id).collect::<Vec<_>>(), vec![waiting[0].id, waiting[1].id]);
+        assert_eq!((by_reference[0].confidence, by_reference[0].date.as_deref()), ("high", Some("2026-12-10 10:30:00")));
+        assert_eq!(found(row("OTHER", "ZZQX TEST ENQUIRY.", "Buyer@Zzqx-Test.invalid", ""))[0].confidence, "high");
+        assert_eq!(found(row("OTHER", "re: zzqx test enquiry", "someone@else.com", ""))[0].confidence, "medium");
+        assert_eq!(found(row("OTHER", "another subject", "buyer@zzqx-test.invalid", "2026-12-10"))[0].confidence, "low");
+        assert!(found(row("OTHER", "another subject", "buyer@zzqx-test.invalid", "2026-12-09")).is_empty());
+        assert!(found(row("", "", "", "")).is_empty());
+        // The reply's file is listed and served: its thread has a register row.
+        let listed = feed_files(&mut db, &[waiting[0].id, waiting[1].id]).unwrap();
+        assert_eq!(listed.iter().map(|f| (f.email_id, f.name.as_str(), f.size)).collect::<Vec<_>>(), vec![(waiting[1].id, "q.pdf", 9)]);
+        assert_eq!(feed_file(&mut db, listed[0].id).unwrap().unwrap().2, b"%PDF-1.4\n");
+        // Without a register row anywhere in the thread, the same file is not served.
+        db.execute("UPDATE emails SET entry_proposed = NULL WHERE id = $1", &[&waiting[0].id]).unwrap();
+        assert!(feed_file(&mut db, listed[0].id).unwrap().is_none());
 
         assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), None);
         set_last_uid(&mut db, "test@local", "INBOX", 7, 42).unwrap();

@@ -67,6 +67,51 @@ pub fn register(agent: &ureq::Agent, token: &str, sheet_id: u64) -> Result<Regis
     Ok(Register { parties, party_by_email: party_by_email(&rows) })
 }
 
+/// What the register row of one docket says about its mail. The GTP feed finds the mail with it.
+#[derive(Debug, Default, PartialEq)]
+pub struct DocketRow {
+    pub reference_no: String,
+    pub subject: String,
+    pub email: String,
+    /// "YYYY-MM-DD", as the API gives a date cell.
+    pub enquiry_date: String,
+}
+
+/// The register rows of one docket number ("ENQ-22389-25-26", already without spaces). Normally one row, or none.
+/// Found through Smartsheet's search, since reading the whole register takes 13 requests.
+// shortcut: a row made in the last few minutes may not be in Smartsheet's search index yet; the caller asks again later
+pub fn docket_rows(agent: &ureq::Agent, token: &str, sheet_id: u64, docket: &str) -> Result<Vec<DocketRow>, String> {
+    let found = get(agent, token, &format!("search/sheets/{sheet_id}?query=%22{docket}%22"))?;
+    let hits = found["results"].as_array().into_iter().flatten().filter(|hit| hit["objectType"] == "row");
+    let ids: Vec<String> = hits.filter_map(|hit| hit["objectId"].as_u64()).map(|id| id.to_string()).take(50).collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sheet = get(agent, token, &format!("sheets/{sheet_id}?rowIds={}", ids.join(",")))?;
+    Ok(rows_of_docket(&sheet, docket))
+}
+
+/// From a sheet answer: the rows whose Docket No is this docket. The search also finds the number quoted in other columns.
+fn rows_of_docket(sheet: &Value, docket: &str) -> Vec<DocketRow> {
+    let column = |title: &str| {
+        let found = sheet["columns"].as_array().into_iter().flatten().find(|column| squash(column["title"].as_str().unwrap_or("")).starts_with(title));
+        found.and_then(|column| column["id"].as_u64())
+    };
+    let ids = ["Docket No", "Reference No", "Email Subject Line", "Enquiry from Email id", "Enquiry Date"].map(column);
+    let mut rows = Vec::new();
+    for row in sheet["rows"].as_array().into_iter().flatten() {
+        let cell = |id: Option<u64>| {
+            let cell = row["cells"].as_array().into_iter().flatten().find(|cell| id.is_some() && cell["columnId"].as_u64() == id);
+            squash(cell.and_then(|cell| cell["displayValue"].as_str().or(cell["value"].as_str())).unwrap_or(""))
+        };
+        let [number, reference_no, subject, email, enquiry_date] = ids.map(cell);
+        if number.replace(' ', "").eq_ignore_ascii_case(docket) {
+            rows.push(DocketRow { reference_no, subject, email, enquiry_date });
+        }
+    }
+    rows
+}
+
 /// From register rows of [party, email cell]: the party people entered most often for each address.
 fn party_by_email(rows: &[[String; 2]]) -> HashMap<String, String> {
     let mut counts: HashMap<String, HashMap<String, usize>> = HashMap::new();
@@ -251,6 +296,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_row_of_a_docket() {
+        // Column titles carry double spaces and a person's name. The search also returns a row that only quotes the number.
+        let sheet = json!({
+            "columns": [{"id": 1, "title": "Docket No"}, {"id": 2, "title": "Reference  No"}, {"id": 3, "title": "Email Subject Line (Puja)"},
+                        {"id": 4, "title": "Enquiry from Email id"}, {"id": 5, "title": "Enquiry Date(MM-DD-YY)"}, {"id": 6, "title": "Remarks"}],
+            "rows": [
+                {"cells": [{"columnId": 1, "value": "ENQ- 22389-25-26"}, {"columnId": 2, "value": "VIK111220261024"}, {"columnId": 3, "displayValue": "Fwd:  Cable enquiry"},
+                           {"columnId": 4, "value": "buyer@customer.in"}, {"columnId": 5, "value": "2026-12-11"}]},
+                {"cells": [{"columnId": 1, "value": "ENQ-30000-25-26"}, {"columnId": 6, "value": "same as ENQ-22389-25-26"}]},
+            ],
+        });
+        let row = DocketRow { reference_no: "VIK111220261024".into(), subject: "Fwd: Cable enquiry".into(), email: "buyer@customer.in".into(), enquiry_date: "2026-12-11".into() };
+        assert_eq!(rows_of_docket(&sheet, "ENQ-22389-25-26"), vec![row]);
+        assert!(rows_of_docket(&sheet, "ENQ-1-25-26").is_empty());
+    }
+
+    #[test]
     fn reference_numbers_as_people_write_them() {
         // Real rows of the register.
         assert_eq!(reference_no("VIKRAN ENGINEERING LIMITED", "2026-12-11 10:24").as_deref(), Some("VIK111220261024"));
@@ -270,7 +332,10 @@ mod tests {
         let register = register(&crate::analyse::http_agent(), &token, sheet.enquiry_sheet).unwrap();
         assert!(register.parties.len() > 1000, "only {} names", register.parties.len());
         assert!(register.party_by_email.len() > 500, "only {} addresses", register.party_by_email.len());
-        assert!(super::register(&crate::analyse::http_agent(), "wrong-token", sheet.enquiry_sheet).is_err_and(|e| e.contains("Smartsheet error 40")));
+        let refused = super::register(&crate::analyse::http_agent(), "wrong-token", sheet.enquiry_sheet).err().unwrap_or_default();
+        assert!(refused.contains("Smartsheet error 40"), "{refused}");
+        // The GTP feed's lookup: a number no row has gives no row, not an error.
+        assert_eq!(docket_rows(&crate::analyse::http_agent(), &token, sheet.enquiry_sheet, "ENQ-0-00-00"), Ok(Vec::new()));
     }
 
     #[test]

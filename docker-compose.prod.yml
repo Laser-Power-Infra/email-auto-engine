@@ -12,6 +12,10 @@ services:
     volumes:
       - ./config.toml:/app/config.toml:ro
 
+    # The GTP feed (README "GTP feed"). It answers only with the key, and only when GTP_FEED_API_KEY is set.
+    ports:
+      - "4185:8080"
+
     restart: unless-stopped
 
     # The console log is the dry run's result (the rows that would be written), so keep enough of it.

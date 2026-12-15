@@ -141,6 +141,135 @@ Once, by hand, on the server:
 | Match with what people entered | `.\compare.ps1 -Since 2026-12-15 -DbContainer postgres -DbUser <user>` |
 | Stop / start | `docker compose stop email-auto-engine` / `docker compose up -d` |
 
+## 8. GTP feed
+
+AUTO GTP asks the engine for the mails and files of one docket. The feed only reads. It is on only when `GTP_FEED_API_KEY` is set (and `config.toml` has `[smartsheet]`); without the key no port is opened. Every call must send the key in the header `x-api-key`, else the answer is `401`.
+
+| Call | Answer |
+|---|---|
+| `GET /api/gtp/docket-emails?docket_no=ENQ-22389-25-26` | JSON: `threads` (one entry per mail, oldest first, with the mail's text) and `files` |
+| `GET /api/gtp/file/<id>` | One attachment. `<id>` comes from `files[].path`. Only files of enquiry mails are served. |
+
+```json
+{
+  "success": true,
+  "docket_no": "ENQ-22389-25-26",
+  "threads": [
+    { "thread_id": "19a…", "subject": "Fwd: …", "date": "2026-12-15 11:42:00", "from": "sales.person@example.com",
+      "direction": "in", "body": "plain text of the mail", "match_confidence": "high" }
+  ],
+  "files": [
+    { "name": "Technical Spec.pdf", "path": "/api/gtp/file/12", "thread_id": "19a…", "subject": "Fwd: …",
+      "date": "2026-12-15 11:42:00", "size": 482113 }
+  ]
+}
+```
+
+- **How a docket finds its mail.** The engine does not know docket numbers: people make the row and Smartsheet numbers it. For each call the engine reads the docket's row from the register and looks for the mail it was made from, best rule first: same Reference No (`high`), same subject and customer address (`high`), same subject only (`medium`), same customer address and enquiry date (`low`). Then every saved mail of that Gmail thread is returned, so a later reminder or change comes last.
+- **`body`** is the mail's plain text without reply marks (`>`), cut at 20,000 characters. The forwarded customer message stays in: it is the client's requirement.
+- **`files`** leaves out pictures placed inside the body (logos). A file that a reminder forwards again (same name and size) is listed once.
+- **Limits.** Only mails the engine saved are known, so a docket made before the engine started gives empty lists. A row made in the last few minutes may not be found yet (Smartsheet's search is a little behind): ask again later. A `medium` match on a common subject can bring more than one enquiry.
+
+On the server: add `GTP_FEED_API_KEY=<long random key>` to `.env.production`. The feed listens on port `4185` of the server (`docker-compose.prod.yml`). To try it:
+
+```
+curl -H "x-api-key: <key>" "http://localhost:4185/api/gtp/docket-emails?docket_no=ENQ-22389-25-26"
+```
+
+## Architecture
+
+What talks to what. The engine is one small program in one container. It only reads from the outside world: nothing is changed in the mailbox, and nothing is written to Smartsheet.
+
+```mermaid
+flowchart LR
+    subgraph Outside["Outside services"]
+        G["Gmail mailbox<br/>IMAP, read-only"]
+        S["Smartsheet<br/>read-only: party names and past rows"]
+        C["Claude API<br/>optional"]
+    end
+    subgraph Server["Server: Docker, network infra"]
+        E["email-auto-engine<br/>one Rust program"]
+        P[("PostgreSQL<br/>database email_engine")]
+    end
+    G -->|"new mails"| E
+    S -->|"sales register"| E
+    E <-->|"mails, attachments, rows"| P
+    E -.->|"only the fields the rules left empty"| C
+    E -->|"dry run"| L["Console log"]
+    P --> K["compare.ps1"]
+    S --> K
+    K --> V["compare.csv"]
+    A["AUTO GTP"] -->|"docket number, with the key"| E
+```
+
+| Part | What it does |
+|---|---|
+| `src/main.rs` | The loop: one cycle every `poll_seconds`. |
+| `src/config.rs` | Reads `config.toml`: mailboxes, senders, sheet ids, LLM settings. |
+| `src/fetch.rs` | Opens each folder read-only, finds the mails that arrived since the last check, saves the ones from listed senders. |
+| `src/db.rs`, `schema.sql` | The three tables: `emails` (one row per mail, with its proposed register row), `attachments`, `folder_state` (how far each folder was read). |
+| `src/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table. |
+| `src/text.rs` | Takes the text out of PDF and Excel attachments and cuts it into parts. |
+| `src/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
+| `src/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
+| `src/feed.rs` | The GTP feed: a small read-only web API, behind a key. |
+| `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
+
+How a change reaches the server:
+
+```mermaid
+flowchart LR
+    A["Push to main"] --> B["GitHub Actions:<br/>unit tests"]
+    B --> C["Build the image,<br/>push to GHCR"]
+    C --> D["Runner on the server:<br/>pull the image,<br/>docker compose up"]
+    D --> E["Container email-auto-engine<br/>in D:/email-auto-engine"]
+```
+
+If the tests or the build fail, the server keeps the version it has.
+
+## Process flow
+
+What happens to one mail, from the mailbox to the console. The cycle repeats every `poll_seconds`.
+
+```mermaid
+flowchart TD
+    A["Every poll_seconds:<br/>open each folder read-only"] --> B{"First check of this folder<br/>and no since date?"}
+    B -->|"yes"| B1["Note where the folder ends.<br/>Read nothing: only later mails count"]
+    B -->|"no"| C["Find the mails that arrived<br/>since the last check"]
+    C --> D{"Sender on the<br/>senders list?"}
+    D -->|"no"| D1["Log: not saved,<br/>sender is not on the list"]
+    D -->|"yes"| E["Save the mail and its attachments<br/>status: pending"]
+    E --> F["Rules read the mail"]
+    F --> G{"What is it?"}
+    G -->|"not an enquiry"| G1["Category other.<br/>Log: no register row"]
+    G -->|"GeM docket mail"| G2["Tender docket row,<br/>no item list"]
+    G -->|"enquiry"| H{"Is a field<br/>still missing?"}
+    H -->|"no"| M["Build the register row,<br/>the item rows and the file names"]
+    H -->|"yes, LLM off"| M
+    H -->|"yes, LLM on"| I["LLM step 1: the mail body only,<br/>for the missing fields"]
+    I --> J{"Item list<br/>still missing?"}
+    J -->|"no"| M
+    J -->|"yes"| K["LLM step 2: attachment text in parts.<br/>Stop when the list is complete,<br/>or at the size or money limit"]
+    K --> M
+    G2 --> N
+    M --> N{"Any problem<br/>on the row?"}
+    N -->|"none"| W["WRITE"]
+    N -->|"some"| X["HOLD with the reason"]
+    W --> Z["Save the row in emails.entry_proposed,<br/>status: analysed.<br/>Print it to the console"]
+    X --> Z
+```
+
+Each check prints one line per folder with the time, and one line per mail with the reason:
+
+```
+[12-15 10:35] laserentry.one@gmail.com [Gmail]/Trash: no mail arrived since the last check (newest saved mail: 12-14 18:10)
+[12-15 10:53] laserentry.one@gmail.com [Gmail]/Trash: 2 mail(s) arrived since the last check, 1 saved
+    12-15 10:51  saved: sales.person@example.com | Fwd: Enquiry of cable
+    12-15 10:52  not saved, the sender is not on the `senders` list: news@example.com | Weekly offers
+```
+
+The times are on the India clock. A mail's time is when it reached the mailbox.
+
 ## How it works
 
 - **Nothing in the mailbox is changed.** Mails are not marked as read, moved or deleted.

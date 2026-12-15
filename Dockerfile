@@ -35,5 +35,8 @@ COPY --from=builder /app/target/release/email_auto_engine /usr/local/bin/email_a
 WORKDIR /app
 USER nobody
 
+# The GTP feed, open only when GTP_FEED_API_KEY is set.
+EXPOSE 8080
+
 # Without arguments it keeps running: one cycle every poll_seconds.
 CMD ["email_auto_engine"]

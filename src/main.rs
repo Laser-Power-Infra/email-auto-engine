@@ -1,6 +1,7 @@
 mod analyse;
 mod config;
 mod db;
+mod feed;
 mod fetch;
 mod rules;
 mod sheet;
@@ -25,6 +26,10 @@ fn main() -> ExitCode {
     }
     if flag("--estimate") {
         return exit(estimate(&cfg));
+    }
+    // The GTP feed answers only while the engine keeps running, not for a single cycle.
+    if !flag("--once") {
+        feed::start(cfg.smartsheet.as_ref());
     }
     loop {
         let ok = cycle(&cfg);
