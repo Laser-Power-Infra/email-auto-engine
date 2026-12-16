@@ -51,3 +51,19 @@ CREATE TABLE IF NOT EXISTS folder_state (
     last_uid    BIGINT NOT NULL,       -- highest mail number already checked in this folder
     PRIMARY KEY (mailbox, folder)
 );
+
+-- The Laser Power step (src/laserpower): one note per mail of a Sent folder that was given to the POST API.
+-- Only this note is kept; the mail itself is never saved.
+CREATE TABLE IF NOT EXISTS relayed (
+    mailbox     TEXT NOT NULL,
+    folder      TEXT NOT NULL,
+    uidvalidity BIGINT NOT NULL,
+    uid         BIGINT NOT NULL,            -- the mail's number in that folder
+    message_id  TEXT,
+    subject     TEXT,
+    size_bytes  BIGINT NOT NULL DEFAULT 0,  -- what was downloaded for this mail, for the daily limit
+    result      TEXT,                       -- 'sent', or why it was set aside; empty while it still has to be sent
+    tries       INT NOT NULL DEFAULT 0,
+    at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (mailbox, folder, uidvalidity, uid)
+);

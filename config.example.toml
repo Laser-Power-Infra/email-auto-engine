@@ -7,7 +7,7 @@ poll_seconds = 120
 [[mailbox]]
 address       = "someone@gmail.com"
 # flow        = "gmail"               # which work the mails are for. "gmail" (also without this line): sales enquiries,
-                                       # they get a register row. "laserpower": only collected, see the next block.
+                                       # they are saved and get a register row. "laserpower": see the next block.
 host          = "imap.gmail.com"
 password_env  = "MAILBOX_A_PASSWORD"   # name of the line in .env that holds the app password
 include_trash = true                   # this mailbox is full, so also read its Trash
@@ -21,13 +21,21 @@ senders = [
     "@customer.in",
 ]
 
+# A Laser Power mailbox: the mails it SENT to the `sent_to` addresses (To, Cc or Bcc) go to a POST API, with their files.
+# None of its mails are saved, and none gets a register row. See README "Laser Power: sent mails to a POST API".
 [[mailbox]]
 address       = "someone@laserpowerinfra.com"
-flow          = "laserpower"          # not a sales mailbox: its mails are saved, and never get a register row
-host          = "imap.gmail.com"       # or your mail host's IMAP server
+flow          = "laserpower"
+host          = "imap.gmail.com"
 password_env  = "MAILBOX_B_PASSWORD"
-include_trash = false
-senders       = ["sales.person@laserpowerinfra.com"]
+sent_to       = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
+since         = "2026-12-15"           # start date, needed: sent mails older than this are not sent to the API
+
+# The POST API of the Laser Power mailboxes, switched off here: without this block those mailboxes are not read at all.
+# To switch it on, remove the "# " in front of the three lines below.
+# [laserpower]
+# post_url       = "https://your-server/api/laserpower/sent-mail"
+# api_key_env    = "LASERPOWER_POST_KEY"  # name of the line in .env that holds the key, sent as the x-api-key header
 
 # The sales register. With this block, rules work out the register row each enquiry would become (party from the
 # register's own history, customer, date and subject from the forwarded message) and save it with the mail.

@@ -25,7 +25,7 @@ For a company (Google Workspace) mailbox the admin must allow IMAP and app passw
 ## 2. Fill in the two settings files
 
 1. Copy `.env.example` to `.env` and paste the app passwords (`MAILBOX_A_PASSWORD`, `MAILBOX_B_PASSWORD`) and, for the sales register, a Smartsheet token as `SMARTSHEET_API_TOKEN`. Only if you switch the LLM step on, also paste a Claude API key from <https://platform.claude.com> as `ANTHROPIC_API_KEY`. `.env` is never committed.
-2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. A mailbox whose mails are not sales enquiries also gets `flow = "laserpower"` (see "Two mailboxes, two folders" below). Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
+2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. A Laser Power mailbox, whose sent mails go to a POST API, gets `flow = "laserpower"`, `sent_to` and `since` instead (see section 9). Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
 
 ## 3. Test the access
 
@@ -176,9 +176,82 @@ On the server: add `GTP_FEED_API_KEY=<long random key>` to `.env.production`. Th
 curl -H "x-api-key: <key>" "http://localhost:4185/api/gtp/docket-emails?docket_no=ENQ-22389-25-26"
 ```
 
+## 9. Laser Power: sent mails to a POST API
+
+For a mailbox with `flow = "laserpower"` the engine works on the **Sent** folder. Every mail that went to one of the `sent_to` addresses (To, Cc or Bcc) on or after the `since` date is given to a POST API, with its files. The mail itself is never saved in the database; only a small note that it was sent is kept (table `relayed`).
+
+Settings in `config.toml`:
+
+```toml
+[[mailbox]]
+address      = "someone@laserpowerinfra.com"
+flow         = "laserpower"
+host         = "imap.gmail.com"
+password_env = "MAILBOX_B_PASSWORD"
+sent_to      = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
+since        = "2026-12-15"     # start date, needed
+
+[laserpower]
+post_url    = "https://your-server/api/laserpower/sent-mail"
+api_key_env = "LASERPOWER_POST_KEY"   # name of the line in .env that holds the key
+```
+
+Without the `[laserpower]` block these mailboxes are not read at all.
+
+What happens every cycle: the folder is opened read-only, the matching mails are found, the ones already noted are left out, and the rest are sent **newest first**, at most 25 per cycle, one POST per mail. `--check` shows the Sent folder and how many mails match, without reading or sending one.
+
+**What the API gets.** `POST <post_url>` with the headers `x-api-key: <key>` and `Content-Type: application/json`:
+
+```json
+{
+  "mailbox": "someone@laserpowerinfra.com",
+  "folder": "[Gmail]/Sent Mail",
+  "message_id": "CAKx...@mail.gmail.com",
+  "thread_id": "19b2c3d4e5f60718",
+  "in_reply_to": null,
+  "from": "someone@laserpowerinfra.com",
+  "to": ["entry.mailbox@gmail.com"],
+  "cc": [],
+  "bcc": [],
+  "subject": "Fwd: Enquiry for cable",
+  "date": "2026-12-16 15:20:00",
+  "body_text": "...",
+  "body_html": "...",
+  "files": [
+    { "name": "enquiry.pdf", "content_type": "application/pdf", "size": 104857, "inline": false, "content_base64": "JVBERi0xLjQK..." }
+  ]
+}
+```
+
+`date` is India time. `thread_id` is Gmail's thread id, the same one the GTP feed gives. `inline: true` marks a picture placed inside the body (mostly logos). `size` is the file's size in bytes before base64. Any text field can be `null`.
+
+**What the API must do:**
+
+- Answer **200 or 201** once the mail is stored. Then the engine notes the mail as sent and never sends it again.
+- Allow a request body of **50 MB**: a mail with large files is big, and base64 makes it a third bigger.
+- Take the same `message_id` twice without making two records. If the engine cannot save its note after a good answer, it sends that mail again in the next cycle.
+
+**What the engine does with other answers:**
+
+| Answer | Meaning | What happens |
+|---|---|---|
+| 400, 413, 422 | The API will not take this mail | Noted with the reason, named in the log, not tried again |
+| anything else, or no answer | Wrong key, wrong address, API down | Nothing is noted; the mail waits and is tried again next cycle |
+
+A mail that makes the engine crash is tried 3 times, then set aside and named in the log.
+
+To send a mail again (a refused one, or all of them to a new API), delete its note; the next cycle sends it:
+
+```sql
+SELECT uid, subject, result, at FROM relayed ORDER BY at DESC;   -- the notes
+DELETE FROM relayed WHERE uid = 12345;                           -- send this one again
+```
+
+Google blocks an account's IMAP for about a day after 2,500 MB of downloads in a day. The engine stops for the day at 1,500 MB per mailbox. With a recent `since` date this is never reached; it matters only when `since` is set years back.
+
 ## Architecture
 
-What talks to what. The engine is one small program in one container. It only reads from the outside world: nothing is changed in the mailbox, and nothing is written to Smartsheet.
+What talks to what. The engine is one small program in one container. It changes nothing in a mailbox and writes nothing to Smartsheet. The only thing it sends out is the Laser Power mails to their POST API (section 9).
 
 ```mermaid
 flowchart LR
@@ -192,6 +265,8 @@ flowchart LR
         P[("PostgreSQL<br/>database email_engine")]
     end
     G -->|"new mails"| E
+    G2["Laser Power mailbox<br/>Sent folder, read-only"] -->|"sent mails"| E
+    E -->|"POST, with the key"| X["POST API<br/>(section 9)"]
     S -->|"sales register"| E
     E <-->|"mails, attachments, rows"| P
     E -.->|"only the fields the rules left empty"| C
@@ -208,14 +283,14 @@ flowchart LR
 | `src/main.rs` | The loop: one cycle every `poll_seconds`. |
 | `src/config.rs` | Reads `config.toml`: mailboxes with their `flow`, senders, sheet ids, LLM settings. |
 | `src/fetch.rs` | Opens each folder read-only, finds the mails that arrived since the last check, saves the ones from listed senders. |
-| `src/db.rs`, `schema.sql` | The three tables: `emails` (one row per mail, with its proposed register row), `attachments`, `folder_state` (how far each folder was read). |
+| `src/db.rs`, `schema.sql` | The tables: `emails` (one row per saved mail, with its proposed register row), `attachments`, `folder_state` (how far each folder was read), `relayed` (one note per Laser Power mail given to the POST API). |
 | `src/text.rs` | Takes the text out of PDF and Excel attachments and cuts it into parts. |
 | **`src/gmail/`: sales enquiries** | The work on the mails of the `flow = "gmail"` mailboxes. |
 | `src/gmail/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table. |
 | `src/gmail/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
 | `src/gmail/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
 | `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. |
-| **`src/laserpower/`: the Laser Power mailbox** | The work on the mails of the `flow = "laserpower"` mailboxes. Nothing yet: they are only collected. |
+| **`src/laserpower/`: the Laser Power mailbox** | The work on the `flow = "laserpower"` mailboxes: finds the mails in Sent that went to the `sent_to` addresses and gives each to the POST API (section 9). |
 | `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
 
 ### Two mailboxes, two folders
@@ -223,9 +298,9 @@ flowchart LR
 Every `[[mailbox]]` block in `config.toml` belongs to one flow, and each flow has its own code folder.
 
 - `flow = "gmail"` (also when the line is missing): the mails are sales enquiries. Each gets its register row, and the GTP feed can give it out.
-- `flow = "laserpower"`: the mails are saved and nothing more. They never get a register row or an LLM call, and the GTP feed never gives them out.
+- `flow = "laserpower"`: the mails this mailbox sent to the `sent_to` addresses go to a POST API (section 9). None of its mails are saved, none gets a register row or an LLM call, and the GTP feed never gives them out.
 
-All mailboxes are checked in every cycle, one after the other, and a failure in one does not stop the others. Each keeps its own mark of how far it was read.
+All mailboxes are checked in every cycle, one after the other, and a failure in one does not stop the others. Each keeps its own record of what was already read or sent.
 
 How a change reaches the server:
 

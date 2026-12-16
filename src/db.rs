@@ -152,6 +152,61 @@ pub fn newest_saved(db: &mut Client, mailbox: &str) -> Result<Option<String>> {
     Ok(row.get(0))
 }
 
+/// One Sent folder, as the Laser Power step keeps its notes (table `relayed`).
+pub struct SentFolder<'a> {
+    pub mailbox: &'a str,
+    pub folder: &'a str,
+    pub uidvalidity: u32,
+}
+
+/// The mail numbers the Laser Power step is finished with: sent, refused by the API, or set aside.
+pub fn relay_done(db: &mut Client, at: &SentFolder) -> Result<Vec<u32>> {
+    let rows = db.query(
+        "SELECT uid FROM relayed WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3 AND result IS NOT NULL",
+        &[&at.mailbox, &at.folder, &i64::from(at.uidvalidity)],
+    )?;
+    Ok(rows.iter().map(|r| r.get::<_, i64>(0) as u32).collect())
+}
+
+/// Counts a try at a mail, before the mail is downloaded. A mail that kills the program never gets its result,
+/// so `relay_give_up` finds it after the restarts.
+pub fn relay_try(db: &mut Client, at: &SentFolder, uid: u32) -> Result<()> {
+    db.execute(
+        "INSERT INTO relayed (mailbox, folder, uidvalidity, uid, tries) VALUES ($1, $2, $3, $4, 1)
+         ON CONFLICT (mailbox, folder, uidvalidity, uid) DO UPDATE SET tries = relayed.tries + 1",
+        &[&at.mailbox, &at.folder, &i64::from(at.uidvalidity), &i64::from(uid)],
+    )?;
+    Ok(())
+}
+
+/// Notes how the try ended. `result` None = the API was not ready: the mail still has to be sent and gets its try back.
+/// The downloaded bytes are counted either way, for the daily limit.
+pub fn relay_note(db: &mut Client, at: &SentFolder, uid: u32, size: usize, result: Option<&str>, message_id: Option<&str>, subject: Option<&str>) -> Result<()> {
+    db.execute(
+        "UPDATE relayed SET result = $5, tries = tries - CASE WHEN $5::text IS NULL THEN 1 ELSE 0 END,
+                size_bytes = size_bytes + $6, message_id = $7, subject = $8, at = now()
+         WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3 AND uid = $4",
+        &[&at.mailbox, &at.folder, &i64::from(at.uidvalidity), &i64::from(uid), &result, &(size as i64), &message_id, &subject],
+    )?;
+    Ok(())
+}
+
+/// Sets aside the mails the step already failed on 3 times without a result. Returns their numbers, each only once.
+pub fn relay_give_up(db: &mut Client, at: &SentFolder) -> Result<Vec<u32>> {
+    let rows = db.query(
+        "UPDATE relayed SET result = 'the engine failed on this mail 3 times', at = now()
+         WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3 AND result IS NULL AND tries >= 3 RETURNING uid",
+        &[&at.mailbox, &at.folder, &i64::from(at.uidvalidity)],
+    )?;
+    Ok(rows.iter().map(|r| r.get::<_, i64>(0) as u32).collect())
+}
+
+/// Bytes downloaded from this mailbox by the Laser Power step in the last 24 hours.
+pub fn relay_bytes_last_day(db: &mut Client, mailbox: &str) -> Result<i64> {
+    let row = db.query_one("SELECT coalesce(sum(size_bytes), 0)::bigint FROM relayed WHERE mailbox = $1 AND at > now() - interval '24 hours'", &[&mailbox])?;
+    Ok(row.get(0))
+}
+
 /// A saved mail waiting for the analysis step.
 pub struct Pending {
     pub id: i64,
@@ -369,6 +424,44 @@ mod tests {
         assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), Some(42));
         // folder renumbered by the server: as if it was never looked at
         assert_eq!(last_uid(&mut db, "test@local", "INBOX", 8).unwrap(), None);
+
+        db.batch_execute(clear).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a database: set DATABASE_URL and run with --include-ignored"]
+    fn laser_power_notes() {
+        let mut db = connect(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+        let clear = "DELETE FROM relayed WHERE mailbox = 'test-relay@local'";
+        db.batch_execute(clear).unwrap();
+        let at = SentFolder { mailbox: "test-relay@local", folder: "Sent", uidvalidity: 7 };
+
+        // Sent: done, and its bytes count for the day.
+        relay_try(&mut db, &at, 10).unwrap();
+        relay_note(&mut db, &at, 10, 1000, Some("sent"), Some("m10@x"), Some("First")).unwrap();
+        // The API was not ready: not done, the try is given back, the bytes still count.
+        relay_try(&mut db, &at, 11).unwrap();
+        relay_note(&mut db, &at, 11, 500, None, Some("m11@x"), Some("Second")).unwrap();
+        // Refused by the API: done, with the reason.
+        relay_try(&mut db, &at, 12).unwrap();
+        relay_note(&mut db, &at, 12, 200, Some("the API refused it (413)"), None, None).unwrap();
+        let mut done = relay_done(&mut db, &at).unwrap();
+        done.sort();
+        assert_eq!(done, [10, 12]);
+        assert_eq!(relay_bytes_last_day(&mut db, "test-relay@local").unwrap(), 1700);
+        let waiting = db.query_one("SELECT tries, result FROM relayed WHERE mailbox = 'test-relay@local' AND uid = 11", &[]).unwrap();
+        assert_eq!((waiting.get::<_, i32>(0), waiting.get::<_, Option<String>>(1)), (0, None));
+        // The folder renumbered by the server is a new folder: nothing is done in it.
+        assert!(relay_done(&mut db, &SentFolder { uidvalidity: 8, ..at }).unwrap().is_empty());
+
+        // A mail that kills the program gets no result: two tries are not enough, the third sets it aside, once.
+        relay_try(&mut db, &at, 13).unwrap();
+        relay_try(&mut db, &at, 13).unwrap();
+        assert!(relay_give_up(&mut db, &at).unwrap().is_empty());
+        relay_try(&mut db, &at, 13).unwrap();
+        assert_eq!(relay_give_up(&mut db, &at).unwrap(), [13]);
+        assert!(relay_give_up(&mut db, &at).unwrap().is_empty());
+        assert!(relay_done(&mut db, &at).unwrap().contains(&13));
 
         db.batch_execute(clear).unwrap();
     }

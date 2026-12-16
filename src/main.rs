@@ -51,11 +51,15 @@ fn full(e: &dyn std::error::Error) -> String {
     text
 }
 
-/// Tests the login of every mailbox. Reads and saves nothing.
+/// Tests the login of every mailbox. Reads, saves and sends nothing.
 fn check(cfg: &config::Config) -> bool {
     let mut ok = true;
     for mb in &cfg.mailbox {
-        match fetch::check(mb) {
+        let report = match mb.flow {
+            config::Flow::Gmail => fetch::check(mb),
+            config::Flow::Laserpower => laserpower::check(mb),
+        };
+        match report {
             Ok(report) => println!("{}: {report}", mb.address),
             Err(e) => {
                 eprintln!("{}: {}", mb.address, full(e.as_ref()));
@@ -77,7 +81,8 @@ fn estimate(cfg: &config::Config) -> bool {
     result.map_err(|e| eprintln!("estimate: {}", full(e.as_ref()))).is_ok()
 }
 
-/// Checks every mailbox once, then works out the register rows of the waiting mails of the gmail-flow mailboxes. A failure in one mailbox does not stop the others.
+/// One cycle: saves the new mails of the gmail-flow mailboxes, sends the sent mails of the laserpower-flow mailboxes to
+/// their API, then works out the register rows of the waiting gmail-flow mails. A failure in one mailbox does not stop the others.
 fn cycle(cfg: &config::Config) -> bool {
     let url = std::env::var("DATABASE_URL").unwrap_or_default();
     // Connect fresh each cycle, so a database restart only costs one cycle.
@@ -90,13 +95,17 @@ fn cycle(cfg: &config::Config) -> bool {
     };
     let mut ok = true;
     for mb in &cfg.mailbox {
-        match fetch::run(mb, &mut db) {
+        let result = match (mb.flow, &cfg.laserpower) {
             // fetch prints what arrived in each folder, and why each mail was saved or not.
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("{}: {}", mb.address, full(e.as_ref()));
-                ok = false;
-            }
+            (config::Flow::Gmail, _) => fetch::run(mb, &mut db),
+            // Prints each mail it gives to the API. Before the sales register step, which can take minutes.
+            (config::Flow::Laserpower, Some(api)) => laserpower::run(api, mb, &mut db),
+            // Without a [laserpower] block the mailbox is not read at all.
+            (config::Flow::Laserpower, None) => Ok(0),
+        };
+        if let Err(e) = result {
+            eprintln!("{}: {}", mb.address, full(e.as_ref()));
+            ok = false;
         }
     }
     if let Some(sheet) = &cfg.smartsheet {

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type TlsStream = native_tls::TlsStream<TcpStream>;
-type Session = imap::Session<TlsStream>;
+pub type Session = imap::Session<TlsStream>;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -25,6 +25,10 @@ pub struct Parsed {
     pub thread_id: Option<String>,
     pub in_reply_to: Option<String>,
     pub sender: String,
+    /// Who the mail went to, lower case. The Laser Power step picks sent mails by these.
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
     pub subject: Option<String>,
     pub sent_at: Option<i64>,
     pub body_text: Option<String>,
@@ -38,7 +42,13 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
     let clean = |s: &str| s.replace('\0', "");
     let message_id = msg.message_id().map(clean);
     let in_reply_to = msg.in_reply_to().and_then(|ids| ids.first()).map(clean);
+    let addresses = |list: Option<mail_parser::AddressList>| -> Vec<String> {
+        list.into_iter().flat_map(|l| l.mailboxes()).filter_map(|m| m.address()).map(|a| clean(a).to_ascii_lowercase()).collect()
+    };
     Some(Parsed {
+        to: addresses(msg.to()),
+        cc: addresses(msg.cc()),
+        bcc: addresses(msg.bcc()),
         sender: clean(msg.from()?.first()?.address()?).to_ascii_lowercase(),
         // References lists the whole chain, first mail first.
         thread_id: msg
@@ -113,7 +123,7 @@ fn raw_command(stream: &mut BufReader<TlsStream>, tag: &str, command: &str) -> R
 
 /// Asks Gmail for the thread numbers of these mails. The mail library's parser rejects this Gmail-only
 /// answer and then loses its place in the conversation, so the question goes over a short connection of its own.
-fn fetch_gmail_thread_ids(mb: &Mailbox, folder: &str, uids: &BTreeSet<u32>) -> Result<HashMap<u32, String>> {
+pub fn fetch_gmail_thread_ids(mb: &Mailbox, folder: &str, uids: &BTreeSet<u32>) -> Result<HashMap<u32, String>> {
     let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
     let mut stream = BufReader::new(tls_stream(mb)?);
     stream.read_line(&mut String::new())?; // greeting
@@ -134,7 +144,7 @@ pub fn run(mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
     let mut session = connect(mb)?;
     let mut saved = if mb.include_inbox { scan(&mut session, mb, "INBOX", db)? } else { 0 };
     if mb.include_trash {
-        let trash = trash_folder(&mut session)?;
+        let trash = special_folder(&mut session, "Trash")?;
         saved += scan(&mut session, mb, &trash, db)?;
     }
     session.logout().ok();
@@ -145,7 +155,7 @@ pub fn run(mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
 pub fn check(mb: &Mailbox) -> Result<String> {
     let mut session = connect(mb)?;
     let gmail = if has_gmail_ids(&mut session)? { "yes" } else { "no" };
-    let trash = if mb.include_trash { trash_folder(&mut session)? } else { "not read".to_string() };
+    let trash = if mb.include_trash { special_folder(&mut session, "Trash")? } else { "not read".to_string() };
     session.logout().ok();
     Ok(format!("login OK, Gmail thread ids: {gmail}, Trash folder: {trash}"))
 }
@@ -163,29 +173,31 @@ fn tls_stream(mb: &Mailbox) -> Result<TlsStream> {
     Ok(native_tls::TlsConnector::new()?.connect(&mb.host, tcp)?)
 }
 
-fn connect(mb: &Mailbox) -> Result<Session> {
+pub fn connect(mb: &Mailbox) -> Result<Session> {
     let password = password(mb)?;
     let mut client = imap::Client::new(tls_stream(mb)?);
     client.read_greeting()?;
     client.login(&mb.address, password).map_err(|(e, _)| e.into())
 }
 
-fn has_gmail_ids(session: &mut Session) -> Result<bool> {
+pub fn has_gmail_ids(session: &mut Session) -> Result<bool> {
     Ok(session.capabilities()?.has_str("X-GM-EXT-1"))
 }
 
-/// Gmail names it "[Gmail]/Trash" or "[Gmail]/Bin" by language, so find it by its flag.
-fn trash_folder(session: &mut Session) -> Result<String> {
+/// The folder with the flag `kind` ("Trash" or "Sent"). Gmail names it by language ("[Gmail]/Trash" or "[Gmail]/Bin"),
+/// so it is found by its flag.
+pub fn special_folder(session: &mut Session, kind: &str) -> Result<String> {
+    let flag = format!("\\{kind}");
     let names = session.list(Some(""), Some("*"))?;
     names
         .iter()
         .find(|n| {
             n.attributes()
                 .iter()
-                .any(|a| matches!(a, NameAttribute::Custom(c) if c.eq_ignore_ascii_case("\\Trash")))
+                .any(|a| matches!(a, NameAttribute::Custom(c) if c.eq_ignore_ascii_case(&flag)))
         })
         .map(|n| n.name().to_string())
-        .ok_or_else(|| "no folder is marked as Trash on this mail server".into())
+        .ok_or_else(|| format!("no folder is marked as {kind} on this mail server").into())
 }
 
 /// After which mail number a scan reads, given the mark saved for the folder. None = read nothing this time and
@@ -287,7 +299,7 @@ fn log_line(at: Option<i64>, what: &str, mail: &Parsed) -> String {
 
 /// "MM-DD HH:MM" on the office clock.
 // shortcut: the office is in India (+05:30), as in db::pending; make both one config value if a mailbox in another time zone is added
-fn clock(unix: i64) -> String {
+pub fn clock(unix: i64) -> String {
     let t = mail_parser::DateTime::from_timestamp(unix + 19_800);
     format!("{:02}-{:02} {:02}:{:02}", t.month, t.day, t.hour, t.minute)
 }
@@ -348,7 +360,8 @@ mod tests {
     #[test]
     fn parse_first_mail() {
         let raw = b"From: \"Vendor Person\" <Person@Vendor.com>\r\n\
-            To: me@example.com\r\n\
+            To: Me <Me@Example.com>, two@example.com\r\n\
+            Cc: boss@example.com\r\n\
             Subject: Tender update\r\n\
             Message-ID: <abc123@vendor.com>\r\n\
             Date: Thu, 10 Dec 2026 10:30:00 +0530\r\n\
@@ -356,6 +369,7 @@ mod tests {
             Hello there\r\n";
         let mail = parse(raw).unwrap();
         assert_eq!(mail.sender, "person@vendor.com");
+        assert_eq!((mail.to, mail.cc, mail.bcc), (vec!["me@example.com".to_string(), "two@example.com".to_string()], vec!["boss@example.com".to_string()], vec![]));
         assert_eq!(mail.subject.as_deref(), Some("Tender update"));
         assert_eq!(mail.message_id.as_deref(), Some("abc123@vendor.com"));
         assert_eq!(mail.thread_id.as_deref(), Some("abc123@vendor.com"));

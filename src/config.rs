@@ -9,21 +9,37 @@ pub struct Config {
     pub smartsheet: Option<Smartsheet>,
     /// With this block an LLM is asked for an item list the rules could not read. Without it no LLM is used at all.
     pub analysis: Option<Analysis>,
+    /// With this block the Laser Power step sends the listed sent mails to a POST API. Without it those mailboxes are not read.
+    pub laserpower: Option<Laserpower>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Laserpower {
+    /// The address every mail is POSTed to.
+    pub post_url: String,
+    /// Name of the .env line that holds the key, sent as the `x-api-key` header.
+    pub api_key_env: String,
 }
 
 /// Which work the mails of a mailbox are for. Each flow has its own folder in src/.
-#[derive(Deserialize, Default, PartialEq, Debug)]
+#[derive(Deserialize, Default, PartialEq, Debug, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
 pub enum Flow {
     /// Sales enquiries: the register rows and the GTP feed (src/gmail).
     #[default]
     Gmail,
-    /// The Laser Power mailbox (src/laserpower): its mails are only collected so far.
+    /// The Laser Power mailbox (src/laserpower): the mails it sent to the `sent_to` addresses go to a POST API. Nothing is saved.
     Laserpower,
 }
 
+/// The mailboxes of one flow.
+pub fn mailboxes(cfg: &Config, flow: Flow) -> impl Iterator<Item = &Mailbox> {
+    cfg.mailbox.iter().filter(move |mb| mb.flow == flow)
+}
+
 fn gmail(cfg: &Config) -> impl Iterator<Item = &Mailbox> {
-    cfg.mailbox.iter().filter(|mb| mb.flow == Flow::Gmail)
+    mailboxes(cfg, Flow::Gmail)
 }
 
 /// The addresses of the mailboxes whose mails are sales enquiries. Only their mails go to the register row step.
@@ -75,7 +91,12 @@ pub struct Mailbox {
     pub include_inbox: bool,
     #[serde(default)]
     pub include_trash: bool,
+    /// flow "gmail": mails from these senders are saved.
+    #[serde(default)]
     pub senders: Vec<String>,
+    /// flow "laserpower": mails of the Sent folder that went to one of these (To, Cc or Bcc) are sent to the API.
+    #[serde(default)]
+    pub sent_to: Vec<String>,
     /// "YYYY-MM-DD": the first run reads the mails from this date on. Without it the engine works in real time:
     /// only mails that arrive after its first start are read.
     pub since: Option<String>,
@@ -114,24 +135,44 @@ fn max_chars() -> usize {
 }
 
 pub fn load(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
-    let cfg: Config = toml::from_str(&std::fs::read_to_string(path)?)?;
+    from_text(&std::fs::read_to_string(path)?)
+}
+
+fn from_text(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
+    let cfg: Config = toml::from_str(text)?;
     for mb in &cfg.mailbox {
-        if mb.senders.is_empty() {
-            return Err(format!("{}: senders list is empty", mb.address).into());
-        }
-        if !mb.include_inbox && !mb.include_trash {
-            return Err(format!("{}: include_inbox and include_trash are both false, so nothing would be read", mb.address).into());
+        match mb.flow {
+            Flow::Gmail => {
+                if mb.senders.is_empty() {
+                    return Err(format!("{}: senders list is empty", mb.address).into());
+                }
+                if !mb.include_inbox && !mb.include_trash {
+                    return Err(format!("{}: include_inbox and include_trash are both false, so nothing would be read", mb.address).into());
+                }
+                if !mb.sent_to.is_empty() {
+                    return Err(format!("{}: sent_to is only for a mailbox with flow = \"laserpower\"", mb.address).into());
+                }
+            }
+            Flow::Laserpower => {
+                // The start date is asked for on purpose: this folder can hold years of mail.
+                if mb.sent_to.is_empty() || mb.since.is_none() {
+                    return Err(format!("{}: flow \"laserpower\" needs a sent_to list and a since date", mb.address).into());
+                }
+            }
         }
         if mb.since.as_ref().is_some_and(|d| imap_date(d).is_none()) {
             return Err(format!("{}: since must be a date like 2026-12-02", mb.address).into());
         }
-        for s in &mb.senders {
-            // Senders are sent to the mail server inside a quoted search string.
+        for s in mb.senders.iter().chain(&mb.sent_to) {
+            // These are sent to the mail server inside a quoted search string.
             let clean = s.chars().all(|c| c.is_ascii_graphic() && c != '"' && c != '\\');
             if !clean || !s.contains('@') {
-                return Err(format!("{}: bad sender entry {s:?}", mb.address).into());
+                return Err(format!("{}: bad address entry {s:?}", mb.address).into());
             }
         }
+    }
+    if cfg.laserpower.as_ref().is_some_and(|lp| !lp.post_url.starts_with("http://") && !lp.post_url.starts_with("https://")) {
+        return Err("[laserpower] post_url must start with http:// or https://".into());
     }
     // The LLM is only asked for the item list of a register row.
     if cfg.analysis.is_some() && cfg.smartsheet.is_none() {
@@ -153,8 +194,18 @@ mod tests {
         // The first mailbox has no `flow` line, so it is a sales mailbox; the second is not, and its mails stay out of that step.
         assert_eq!(cfg.mailbox[1].flow, super::Flow::Laserpower);
         assert_eq!(super::gmail_mailboxes(&cfg), ["someone@gmail.com"]);
+        assert_eq!(super::mailboxes(&cfg, super::Flow::Laserpower).map(|mb| mb.sent_to.len()).collect::<Vec<_>>(), [2]);
         let text = std::fs::read_to_string("config.example.toml").unwrap();
-        assert!(toml::from_str::<super::Config>(&text.replace("\"laserpower\"", "\"sales\"")).is_err());
+        let refused = |changed: String| super::from_text(&changed).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!refused(text.replace("\"laserpower\"", "\"sales\"")).is_empty());
+        // A Laser Power mailbox without its start date or its list, and a sales mailbox with such a list, are refused.
+        assert!(refused(text.replace("since         = \"2026-12-15\"", "")).contains("needs a sent_to list and a since date"));
+        assert!(refused(text.replace("flow          = \"laserpower\"", "senders = [\"a@b.com\"]")).contains("sent_to is only for"));
+        // The POST API is switched off in the example; its block must load once the marks are taken away, and needs a web address.
+        assert!(cfg.laserpower.is_none());
+        let on = text.replace("# [laserpower]", "[laserpower]").replace("# post_url", "post_url").replace("# api_key_env    = \"LASERPOWER", "api_key_env    = \"LASERPOWER");
+        assert_eq!(super::from_text(&on).unwrap().laserpower.unwrap().api_key_env, "LASERPOWER_POST_KEY");
+        assert!(refused(on.replace("\"https://", "\"ftp://")).contains("post_url must start with"));
         assert_eq!(cfg.smartsheet.unwrap().types["laser_tender"], "Laser Tender");
         // The LLM is switched off in the example; its block must still load once the marks are taken away.
         assert!(cfg.analysis.is_none());
