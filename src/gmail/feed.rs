@@ -2,7 +2,8 @@
 //! Every call needs the key in the `x-api-key` header. Nothing here writes to the database, the mailbox or Smartsheet.
 
 use crate::config::Smartsheet;
-use crate::{db, fetch, rules, sheet};
+use crate::gmail::{rules, sheet};
+use crate::{db, fetch};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -111,7 +112,7 @@ fn database() -> Result<postgres::Client, Failure> {
 /// read from the register, and the mail it was made from is found in the database.
 fn docket_emails(token_env: &str, sheet_id: u64, docket: &str) -> Result<Value, Failure> {
     let token = std::env::var(token_env).map_err(|_| (500, "the Smartsheet token is not set", token_env.to_string()))?;
-    let rows = sheet::docket_rows(&crate::analyse::http_agent(), &token, sheet_id, docket).map_err(|e| (502, "Smartsheet could not be read", e))?;
+    let rows = sheet::docket_rows(&crate::gmail::analyse::http_agent(), &token, sheet_id, docket).map_err(|e| (502, "Smartsheet could not be read", e))?;
     let mut db = database()?;
     let unread = |e: Box<dyn std::error::Error>| (500, "the database could not be read", e.to_string());
     let mut mails: Vec<db::FeedMail> = Vec::new();

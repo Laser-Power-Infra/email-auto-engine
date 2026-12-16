@@ -1,10 +1,10 @@
 //! What plain rules can read from a mail: who the customer is, when they wrote and what kind of enquiry it is.
 //! No LLM is used here.
 
-use crate::analyse::Doc;
+use crate::gmail::analyse::Doc;
 use crate::config::Smartsheet;
 use crate::db::Pending;
-use crate::sheet::{self, Register};
+use crate::gmail::sheet::{self, Register};
 use serde_json::{Value, json};
 
 const LASER_TENDER: &str = "Laser Tender";

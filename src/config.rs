@@ -11,14 +11,35 @@ pub struct Config {
     pub analysis: Option<Analysis>,
 }
 
+/// Which work the mails of a mailbox are for. Each flow has its own folder in src/.
+#[derive(Deserialize, Default, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Flow {
+    /// Sales enquiries: the register rows and the GTP feed (src/gmail).
+    #[default]
+    Gmail,
+    /// The Laser Power mailbox (src/laserpower): its mails are only collected so far.
+    Laserpower,
+}
+
+fn gmail(cfg: &Config) -> impl Iterator<Item = &Mailbox> {
+    cfg.mailbox.iter().filter(|mb| mb.flow == Flow::Gmail)
+}
+
+/// The addresses of the mailboxes whose mails are sales enquiries. Only their mails go to the register row step.
+pub fn gmail_mailboxes(cfg: &Config) -> Vec<String> {
+    gmail(cfg).map(|mb| mb.address.clone()).collect()
+}
+
 /// The mail domains of our own people: a message forwarded from one of them is not the customer's.
 // shortcut: taken from the listed full-address senders, so a customer listed by full address counts as ours;
 // add an own_domains setting when a customer is listed that way
+// Only the gmail-flow mailboxes count: this is for the sales rules, and another flow may list a customer by full address.
 pub fn own_domains(cfg: &Config) -> Vec<String> {
     const PUBLIC: [&str; 7] = ["gmail.com", "yahoo.com", "yahoo.co.in", "yahoo.in", "outlook.com", "hotmail.com", "rediffmail.com"];
-    let senders = cfg.mailbox.iter().flat_map(|mb| &mb.senders).filter(|sender| !sender.starts_with('@'));
+    let senders = gmail(cfg).flat_map(|mb| &mb.senders).filter(|sender| !sender.starts_with('@'));
     let mut domains: Vec<String> = senders
-        .chain(cfg.mailbox.iter().map(|mb| &mb.address))
+        .chain(gmail(cfg).map(|mb| &mb.address))
         .filter_map(|address| address.rsplit_once('@'))
         .map(|(_, domain)| domain.to_ascii_lowercase())
         .filter(|domain| !PUBLIC.contains(&domain.as_str()))
@@ -44,6 +65,9 @@ pub struct Smartsheet {
 #[serde(deny_unknown_fields)]
 pub struct Mailbox {
     pub address: String,
+    /// "gmail" (also without the line) or "laserpower".
+    #[serde(default)]
+    pub flow: Flow,
     pub host: String,
     pub password_env: String,
     /// false = do not read the Inbox (for a mailbox whose mails are only wanted from Trash).
@@ -126,10 +150,14 @@ mod tests {
     fn example_file_is_valid() {
         let cfg = super::load("config.example.toml").unwrap();
         assert_eq!(super::own_domains(&cfg), ["laserpowerinfra.com"]);
+        // The first mailbox has no `flow` line, so it is a sales mailbox; the second is not, and its mails stay out of that step.
+        assert_eq!(cfg.mailbox[1].flow, super::Flow::Laserpower);
+        assert_eq!(super::gmail_mailboxes(&cfg), ["someone@gmail.com"]);
+        let text = std::fs::read_to_string("config.example.toml").unwrap();
+        assert!(toml::from_str::<super::Config>(&text.replace("\"laserpower\"", "\"sales\"")).is_err());
         assert_eq!(cfg.smartsheet.unwrap().types["laser_tender"], "Laser Tender");
         // The LLM is switched off in the example; its block must still load once the marks are taken away.
         assert!(cfg.analysis.is_none());
-        let text = std::fs::read_to_string("config.example.toml").unwrap();
         let (before, block) = text.split_once("# [analysis]").unwrap();
         let analysis = toml::from_str::<super::Config>(&format!("{before}[analysis]{}", block.replace("\n# ", "\n"))).unwrap().analysis.unwrap();
         assert_eq!(analysis.max_chars_per_mail, 120_000);

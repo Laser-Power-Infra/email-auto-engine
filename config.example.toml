@@ -6,6 +6,8 @@ poll_seconds = 120
 
 [[mailbox]]
 address       = "someone@gmail.com"
+# flow        = "gmail"               # which work the mails are for. "gmail" (also without this line): sales enquiries,
+                                       # they get a register row. "laserpower": only collected, see the next block.
 host          = "imap.gmail.com"
 password_env  = "MAILBOX_A_PASSWORD"   # name of the line in .env that holds the app password
 include_trash = true                   # this mailbox is full, so also read its Trash
@@ -21,6 +23,7 @@ senders = [
 
 [[mailbox]]
 address       = "someone@laserpowerinfra.com"
+flow          = "laserpower"          # not a sales mailbox: its mails are saved, and never get a register row
 host          = "imap.gmail.com"       # or your mail host's IMAP server
 password_env  = "MAILBOX_B_PASSWORD"
 include_trash = false

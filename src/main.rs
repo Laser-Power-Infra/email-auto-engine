@@ -1,11 +1,11 @@
-mod analyse;
 mod config;
 mod db;
-mod feed;
 mod fetch;
-mod rules;
-mod sheet;
+mod gmail;
+mod laserpower;
 mod text;
+
+use gmail::{analyse, feed};
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -73,11 +73,11 @@ fn estimate(cfg: &config::Config) -> bool {
         return false;
     };
     let result = db::connect(&std::env::var("DATABASE_URL").unwrap_or_default())
-        .and_then(|mut db| analyse::estimate(analysis, sheet, &config::own_domains(cfg), &mut db));
+        .and_then(|mut db| analyse::estimate(analysis, sheet, &config::own_domains(cfg), &config::gmail_mailboxes(cfg), &mut db));
     result.map_err(|e| eprintln!("estimate: {}", full(e.as_ref()))).is_ok()
 }
 
-/// Checks every mailbox once, then works out the register rows of waiting mails. A failure in one mailbox does not stop the others.
+/// Checks every mailbox once, then works out the register rows of the waiting mails of the gmail-flow mailboxes. A failure in one mailbox does not stop the others.
 fn cycle(cfg: &config::Config) -> bool {
     let url = std::env::var("DATABASE_URL").unwrap_or_default();
     // Connect fresh each cycle, so a database restart only costs one cycle.
@@ -100,7 +100,7 @@ fn cycle(cfg: &config::Config) -> bool {
         }
     }
     if let Some(sheet) = &cfg.smartsheet {
-        match analyse::run(cfg.analysis.as_ref(), sheet, &config::own_domains(cfg), &mut db) {
+        match analyse::run(cfg.analysis.as_ref(), sheet, &config::own_domains(cfg), &config::gmail_mailboxes(cfg), &mut db) {
             // Nothing waiting is not news: the mail lines above already say why.
             Ok(0) => {}
             Ok(done) => println!("[{}] register rows: {done} mail(s) done", fetch::now()),

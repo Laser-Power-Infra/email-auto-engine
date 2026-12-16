@@ -6,7 +6,7 @@
 use crate::config::{Analysis, Smartsheet};
 use crate::db::{self, Pending};
 use crate::fetch::Attachment;
-use crate::rules::{self, Found};
+use crate::gmail::rules::{self, Found};
 use crate::text;
 use base64::Engine;
 use serde_json::{Map, Value, json};
@@ -383,7 +383,7 @@ fn fill(
 fn form_files<'a>(mail: &Pending, attachments: impl Iterator<Item = &'a Attachment>) -> Value {
     let inside_body = |file: &&Attachment| file.is_inline && file.content_type.as_deref().is_some_and(|kind| kind.starts_with("image/"));
     let named = attachments.filter(|file| !inside_body(file)).filter_map(|file| file.filename.clone());
-    std::iter::once(crate::sheet::print_name(mail.subject.as_deref().unwrap_or(""))).chain(named).collect::<Vec<_>>().into()
+    std::iter::once(crate::gmail::sheet::print_name(mail.subject.as_deref().unwrap_or(""))).chain(named).collect::<Vec<_>>().into()
 }
 
 /// The token numbers of one or more calls, in the form the API reports them, with the number of calls.
@@ -395,18 +395,18 @@ fn usage_of(tokens: &[f64; 4], calls: usize) -> Value {
 
 /// Works out the register row of every waiting mail and returns how many were done. Nothing is written to Smartsheet.
 /// `llm` is asked for the fields the rules did not find; without it such a row is marked for a person.
-/// `own` are the mail domains of our own people.
-pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut postgres::Client) -> Result<usize> {
+/// `own` are the mail domains of our own people, `mailboxes` the mailboxes whose mails are sales enquiries.
+pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes: &[String], db: &mut postgres::Client) -> Result<usize> {
     // A mail that already killed the engine three times is set aside, so the mails behind it are worked on.
-    for (id, subject) in db::give_up(db)? {
+    for (id, subject) in db::give_up(db, mailboxes)? {
         println!("[mail {id}] no register row: the engine failed on this mail 3 times, it needs a person | {}", subject.as_deref().unwrap_or("(no subject)"));
     }
-    let waiting = db::pending(db, MAILS_PER_CYCLE)?;
+    let waiting = db::pending(db, MAILS_PER_CYCLE, mailboxes)?;
     if waiting.is_empty() {
         return Ok(0);
     }
     let agent = http_agent();
-    let register = crate::sheet::register(&agent, &secret(&sheet.token_env)?, sheet.enquiry_sheet)?;
+    let register = crate::gmail::sheet::register(&agent, &secret(&sheet.token_env)?, sheet.enquiry_sheet)?;
     let api_key = llm.map(|cfg| secret(&cfg.api_key_env)).transpose()?;
     let llm = llm.zip(api_key.as_deref());
 
@@ -433,7 +433,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
                 row["files"] = form_files(&mail, db::attachments(db, mail.id)?.iter());
                 let category = category(sheet, &kind);
                 if category.is_some() {
-                    crate::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
+                    crate::gmail::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
                 } else {
                     log_no_row(&mail);
                 }
@@ -545,7 +545,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
             })
             .collect();
 
-        let mut row = crate::sheet::proposed(&answer, &kind, &register.parties, mail.sent_local.as_deref());
+        let mut row = crate::gmail::sheet::proposed(&answer, &kind, &register.parties, mail.sent_local.as_deref());
         row["files"] = form_files(&mail, docs.iter().map(|doc| &doc.file));
         let problems = row["problems"].as_array_mut().expect("proposed always writes the list");
         match (by["items"].as_str(), &filled.trouble) {
@@ -560,7 +560,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], db: &mut 
         answer["by"] = by.into();
         db::save_analysis(db, mail.id, &category, &answer.to_string(), &filled.not_read, Some(&row.to_string()), usage)?;
         // Dry run: what would go into the two sheets, in their own column format. Nothing is written to Smartsheet.
-        crate::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
+        crate::gmail::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
         done += 1;
     }
     if calls > 0 {
@@ -584,13 +584,13 @@ fn cost(cfg: &Analysis, usage: &Value) -> f64 {
 }
 
 /// Shows what the waiting mails would send to the LLM, without calling it. Costs nothing.
-pub fn estimate(cfg: &Analysis, sheet: &Smartsheet, own: &[String], db: &mut postgres::Client) -> Result<()> {
-    let waiting = db::pending(db, i64::MAX)?;
+pub fn estimate(cfg: &Analysis, sheet: &Smartsheet, own: &[String], mailboxes: &[String], db: &mut postgres::Client) -> Result<()> {
+    let waiting = db::pending(db, i64::MAX, mailboxes)?;
     if waiting.is_empty() {
         println!("estimate: no mail is waiting");
         return Ok(());
     }
-    let register = crate::sheet::register(&http_agent(), &secret(&sheet.token_env)?, sheet.enquiry_sheet)?;
+    let register = crate::gmail::sheet::register(&http_agent(), &secret(&sheet.token_env)?, sheet.enquiry_sheet)?;
     let (mut no_call, mut body_calls, mut body_chars) = (0, 0, 0);
     let (mut may_read_files, mut first_part, mut all_parts, mut pictures) = (0, 0, 0, 0);
     let mut fields = std::collections::BTreeMap::<&str, usize>::new();

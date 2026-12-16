@@ -25,7 +25,7 @@ For a company (Google Workspace) mailbox the admin must allow IMAP and app passw
 ## 2. Fill in the two settings files
 
 1. Copy `.env.example` to `.env` and paste the app passwords (`MAILBOX_A_PASSWORD`, `MAILBOX_B_PASSWORD`) and, for the sales register, a Smartsheet token as `SMARTSHEET_API_TOKEN`. Only if you switch the LLM step on, also paste a Claude API key from <https://platform.claude.com> as `ANTHROPIC_API_KEY`. `.env` is never committed.
-2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
+2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. A mailbox whose mails are not sales enquiries also gets `flow = "laserpower"` (see "Two mailboxes, two folders" below). Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
 
 ## 3. Test the access
 
@@ -204,16 +204,28 @@ flowchart LR
 
 | Part | What it does |
 |---|---|
+| **Shared by every mailbox** | |
 | `src/main.rs` | The loop: one cycle every `poll_seconds`. |
-| `src/config.rs` | Reads `config.toml`: mailboxes, senders, sheet ids, LLM settings. |
+| `src/config.rs` | Reads `config.toml`: mailboxes with their `flow`, senders, sheet ids, LLM settings. |
 | `src/fetch.rs` | Opens each folder read-only, finds the mails that arrived since the last check, saves the ones from listed senders. |
 | `src/db.rs`, `schema.sql` | The three tables: `emails` (one row per mail, with its proposed register row), `attachments`, `folder_state` (how far each folder was read). |
-| `src/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table. |
 | `src/text.rs` | Takes the text out of PDF and Excel attachments and cuts it into parts. |
-| `src/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
-| `src/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
-| `src/feed.rs` | The GTP feed: a small read-only web API, behind a key. |
+| **`src/gmail/`: sales enquiries** | The work on the mails of the `flow = "gmail"` mailboxes. |
+| `src/gmail/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table. |
+| `src/gmail/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
+| `src/gmail/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
+| `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. |
+| **`src/laserpower/`: the Laser Power mailbox** | The work on the mails of the `flow = "laserpower"` mailboxes. Nothing yet: they are only collected. |
 | `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
+
+### Two mailboxes, two folders
+
+Every `[[mailbox]]` block in `config.toml` belongs to one flow, and each flow has its own code folder.
+
+- `flow = "gmail"` (also when the line is missing): the mails are sales enquiries. Each gets its register row, and the GTP feed can give it out.
+- `flow = "laserpower"`: the mails are saved and nothing more. They never get a register row or an LLM call, and the GTP feed never gives them out.
+
+All mailboxes are checked in every cycle, one after the other, and a failure in one does not stop the others. Each keeps its own mark of how far it was read.
 
 How a change reaches the server:
 

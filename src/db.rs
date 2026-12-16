@@ -31,7 +31,7 @@ pub struct FeedMail {
 /// The mails of the docket whose register row is `row`: the mail the row was made from, and every other saved mail
 /// of its thread, oldest first. The mail is found the way compare.ps1 does it, best rule first:
 /// 1 same Reference No, 2 same subject and customer address, 3 same subject, 4 same customer address and enquiry date.
-pub fn docket_mails(db: &mut Client, row: &crate::sheet::DocketRow) -> Result<Vec<FeedMail>> {
+pub fn docket_mails(db: &mut Client, row: &crate::gmail::sheet::DocketRow) -> Result<Vec<FeedMail>> {
     // Subjects are compared without "Fwd:", case, spaces and punctuation.
     let key = |text: &str| format!(r"regexp_replace(regexp_replace(lower({text}), '^(\s*(fwd?|re)\s*:)+', ''), '[^a-z0-9]', '', 'g')");
     let sql = format!(
@@ -166,14 +166,15 @@ pub struct Pending {
     pub body_html: Option<String>,
 }
 
+/// The waiting mails of `mailboxes` (the sales register step gives its own, so the mails of another flow are never taken).
 /// Oldest first, so the first mail of a chain gets its row before a reminder does.
-pub fn pending(db: &mut Client, limit: i64) -> Result<Vec<Pending>> {
+pub fn pending(db: &mut Client, limit: i64, mailboxes: &[String]) -> Result<Vec<Pending>> {
     let rows = db.query(
         "SELECT id, mailbox, thread_id, sender, subject, body_text, body_html,
                 -- shortcut: the office is in India; make this a config value if a mailbox in another time zone is added
                 to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI')
-         FROM emails WHERE status = 'pending' ORDER BY sent_at NULLS LAST, id LIMIT $1",
-        &[&limit],
+         FROM emails WHERE status = 'pending' AND mailbox = ANY($2) ORDER BY sent_at NULLS LAST, id LIMIT $1",
+        &[&limit, &mailboxes],
     )?;
     Ok(rows
         .iter()
@@ -188,13 +189,13 @@ pub fn tries(db: &mut Client, email_id: i64, change: i32) -> Result<()> {
     Ok(())
 }
 
-/// Sets aside the waiting mails the engine already failed on 3 times, so one bad mail cannot hold up the others for good.
-/// Returns them as (id, subject), each only once.
-pub fn give_up(db: &mut Client) -> Result<Vec<(i64, Option<String>)>> {
+/// Sets aside the waiting mails of `mailboxes` the engine already failed on 3 times, so one bad mail cannot hold up the
+/// others for good. Returns them as (id, subject), each only once.
+pub fn give_up(db: &mut Client, mailboxes: &[String]) -> Result<Vec<(i64, Option<String>)>> {
     let rows = db.query(
         "UPDATE emails SET status = 'failed', error = 'the engine failed on this mail 3 times'
-         WHERE status = 'pending' AND attempts >= 3 RETURNING id, subject",
-        &[],
+         WHERE status = 'pending' AND attempts >= 3 AND mailbox = ANY($1) RETURNING id, subject",
+        &[&mailboxes],
     )?;
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
@@ -293,10 +294,11 @@ mod tests {
         assert_eq!(rows[0].get::<_, String>(3), "INBOX");
         assert_eq!(rows[0].get::<_, String>(4), "2026-12-10 05:00");
 
-        // Oldest pending first; the reply carries its attachment.
-        // No limit: a development database can hold more than a hundred real mails that wait.
-        let waiting: Vec<Pending> = pending(&mut db, i64::MAX).unwrap().into_iter().filter(|p| p.mailbox == "test@local").collect();
+        // Oldest pending first; the reply carries its attachment. Only the mails of the mailboxes asked for are taken.
+        let (ours, another) = (["test@local".to_string()], ["other-flow@local".to_string()]);
+        let waiting = pending(&mut db, i64::MAX, &ours).unwrap();
         assert_eq!(waiting.len(), 2);
+        assert!(pending(&mut db, i64::MAX, &another).unwrap().is_empty());
         let files = attachments(&mut db, waiting[1].id).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename.as_deref(), Some("q.pdf"));
@@ -325,10 +327,10 @@ mod tests {
         // The GTP feed: the docket's register row leads to the first mail, and its thread brings the reply along, oldest first.
         let proposed = r#"{"enquiry": {"reference_no": "ZZQ101220261030", "subject": "Fwd: Zzqx test enquiry", "email": "buyer@zzqx-test.invalid", "enquiry_date": "2026-12-10"}}"#;
         db.execute("UPDATE emails SET entry_proposed = ($2::text)::jsonb WHERE id = $1", &[&waiting[0].id, &proposed]).unwrap();
-        let row = |reference_no: &str, subject: &str, email: &str, enquiry_date: &str| crate::sheet::DocketRow {
+        let row = |reference_no: &str, subject: &str, email: &str, enquiry_date: &str| crate::gmail::sheet::DocketRow {
             reference_no: reference_no.into(), subject: subject.into(), email: email.into(), enquiry_date: enquiry_date.into(),
         };
-        let mut found = |row: crate::sheet::DocketRow| docket_mails(&mut db, &row).unwrap();
+        let mut found = |row: crate::gmail::sheet::DocketRow| docket_mails(&mut db, &row).unwrap();
         let by_reference = found(row("zzq101220261030", "", "", ""));
         assert_eq!(by_reference.iter().map(|m| m.id).collect::<Vec<_>>(), vec![waiting[0].id, waiting[1].id]);
         assert_eq!((by_reference[0].confidence, by_reference[0].date.as_deref()), ("high", Some("2026-12-10 10:30:00")));
@@ -347,18 +349,20 @@ mod tests {
 
         // A mail the engine keeps failing on: a wait for the LLM gives its try back, the third real try sets it aside, once.
         let reply_id = waiting[1].id;
-        let still_waits = |db: &mut Client| pending(db, i64::MAX).unwrap().iter().any(|p| p.id == reply_id);
+        let still_waits = |db: &mut Client| pending(db, i64::MAX, &ours).unwrap().iter().any(|p| p.id == reply_id);
         for change in [1, 1, 1, -1] {
             tries(&mut db, reply_id, change).unwrap();
         }
-        assert!(!give_up(&mut db).unwrap().iter().any(|(id, _)| *id == reply_id));
+        assert!(give_up(&mut db, &ours).unwrap().is_empty());
         assert!(still_waits(&mut db));
         tries(&mut db, reply_id, 1).unwrap();
-        assert!(give_up(&mut db).unwrap().iter().any(|(id, _)| *id == reply_id));
+        // Another flow's step never sets this mail aside.
+        assert!(give_up(&mut db, &another).unwrap().is_empty());
+        assert_eq!(give_up(&mut db, &ours).unwrap().iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![reply_id]);
         assert!(!still_waits(&mut db));
         let status: String = db.query_one("SELECT status FROM emails WHERE id = $1", &[&reply_id]).unwrap().get(0);
         assert_eq!(status, "failed");
-        assert!(give_up(&mut db).unwrap().is_empty());
+        assert!(give_up(&mut db, &ours).unwrap().is_empty());
 
         assert_eq!(last_uid(&mut db, "test@local", "INBOX", 7).unwrap(), None);
         set_last_uid(&mut db, "test@local", "INBOX", 7, 42).unwrap();

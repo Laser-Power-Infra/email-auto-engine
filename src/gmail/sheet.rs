@@ -329,13 +329,13 @@ mod tests {
     fn register_of_the_real_sheet() {
         let (Ok(token), Ok(cfg)) = (std::env::var("SMARTSHEET_API_TOKEN"), crate::config::load("config.toml")) else { return };
         let Some(sheet) = cfg.smartsheet else { return };
-        let register = register(&crate::analyse::http_agent(), &token, sheet.enquiry_sheet).unwrap();
+        let register = register(&crate::gmail::analyse::http_agent(), &token, sheet.enquiry_sheet).unwrap();
         assert!(register.parties.len() > 1000, "only {} names", register.parties.len());
         assert!(register.party_by_email.len() > 500, "only {} addresses", register.party_by_email.len());
-        let refused = super::register(&crate::analyse::http_agent(), "wrong-token", sheet.enquiry_sheet).err().unwrap_or_default();
+        let refused = super::register(&crate::gmail::analyse::http_agent(), "wrong-token", sheet.enquiry_sheet).err().unwrap_or_default();
         assert!(refused.contains("Smartsheet error 40"), "{refused}");
         // The GTP feed's lookup: a number no row has gives no row, not an error.
-        assert_eq!(docket_rows(&crate::analyse::http_agent(), &token, sheet.enquiry_sheet, "ENQ-0-00-00"), Ok(Vec::new()));
+        assert_eq!(docket_rows(&crate::gmail::analyse::http_agent(), &token, sheet.enquiry_sheet, "ENQ-0-00-00"), Ok(Vec::new()));
     }
 
     #[test]
