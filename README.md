@@ -25,7 +25,7 @@ For a company (Google Workspace) mailbox the admin must allow IMAP and app passw
 ## 2. Fill in the two settings files
 
 1. Copy `.env.example` to `.env` and paste the app passwords (`MAILBOX_A_PASSWORD`, `MAILBOX_B_PASSWORD`) and, for the sales register, a Smartsheet token as `SMARTSHEET_API_TOKEN`. Only if you switch the LLM step on, also paste a Claude API key from <https://platform.claude.com> as `ANTHROPIC_API_KEY`. `.env` is never committed.
-2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. A Laser Power mailbox, whose sent mails go to a POST API, gets `flow = "laserpower"`, `sent_to` and `since` instead (see section 9). Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
+2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. A Laser Power mailbox, whose sent mails go to a POST API and whose Inbox mails are saved by category, gets `flow = "laserpower"`, `sent_to`, `since` and `categories` instead (see section 9). Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
 
 ## 3. Test the access
 
@@ -176,9 +176,16 @@ On the server: add `GTP_FEED_API_KEY=<long random key>` to `.env.production`. Th
 curl -H "x-api-key: <key>" "http://localhost:4185/api/gtp/docket-emails?docket_no=ENQ-22389-25-26"
 ```
 
-## 9. Laser Power: sent mails to a POST API
+## 9. Laser Power: categories, and sent mails to a POST API
 
-For a mailbox with `flow = "laserpower"` the engine works on the **Sent** folder. Every mail that went to one of the `sent_to` addresses (To, Cc or Bcc) on or after the `since` date is given to a POST API, with its files. The mail itself is never saved in the database; only a small note that it was sent is kept (table `relayed`).
+For a mailbox with `flow = "laserpower"` the engine saves three kinds of mail, each under a category:
+
+| Category | Which mails | Saved | Sent to the API |
+|---|---|---|---|
+| a name from `categories`, for example `reverse_auction` | **Inbox** mails whose subject holds one of the category's words | yes | no |
+| `send_armouring` | **Sent** mails that went to one of the `sent_to` addresses (To, Cc or Bcc) | yes | yes, with their files |
+
+Only mails on or after the `since` date are read. Both folders are opened read-only.
 
 Settings in `config.toml`:
 
@@ -190,15 +197,32 @@ host         = "imap.gmail.com"
 password_env = "MAILBOX_B_PASSWORD"
 sent_to      = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
 since        = "2026-12-15"     # start date, needed
+categories = [
+    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"] },
+    { name = "tender_clarification", words = ["Clarification", "Required document"] },
+]
 
 [laserpower]
 post_url    = "https://your-server/api/laserpower/sent-mail"
 api_key_env = "LASERPOWER_POST_KEY"   # name of the line in .env that holds the key
 ```
 
-Without the `[laserpower]` block these mailboxes are not read at all.
+Without the `[laserpower]` block the Sent folder is not read. Without `categories` the Inbox is not read.
 
-What happens every cycle: the folder is opened read-only, the matching mails are found, the ones already noted are left out, and the rest are sent **newest first**, at most 25 per cycle, one POST per mail. `--check` shows the Sent folder and how many mails match, without reading or sending one.
+**The Inbox categories.** Every cycle the engine reads the headers of the mails that arrived since its last look, and saves the mails whose **subject** fits a category. The body is not looked at: words like "clarification" stand in too many signatures and newsletters.
+
+- A word fits as a whole word, and capitals do not matter: `RA` fits "RA Notification" and "Fwd: RA-2", not "Rate". `Auction` does not fit "Auctions"; add that word if it is wanted.
+- A subject that fits two categories gets the first one of the list.
+- To change a category, change its words in `config.toml` and restart. The new words count for mails that arrive from then on. To read the Inbox again from the `since` date: `DELETE FROM folder_state WHERE mailbox = '<address>' AND folder = 'INBOX';` (a mail already saved is not saved twice).
+
+**Where the mails are.** In the same tables as the sales mails, `emails` and `attachments`, with `category` filled and `status = 'saved'`. They get no register row and no LLM call, and the GTP feed never gives them out.
+
+```sql
+SELECT category, count(*) FROM emails WHERE status = 'saved' GROUP BY 1;
+SELECT sent_at, category, sender, subject FROM emails WHERE status = 'saved' ORDER BY sent_at DESC;
+```
+
+**The Sent mails.** Every cycle the matching mails are found, the ones already noted in the table `relayed` are left out, and the rest are sent **newest first**, at most 25 per cycle, one POST per mail. Each mail is saved (category `send_armouring`) just before it is sent, so it is in the database whatever the API answers. `--check` shows the Sent folder, how many mails match and the Inbox categories, without reading or sending one.
 
 **What the API gets.** `POST <post_url>` with the headers `x-api-key: <key>` and `Content-Type: application/json`:
 
@@ -265,7 +289,7 @@ flowchart LR
         P[("PostgreSQL<br/>database email_engine")]
     end
     G -->|"new mails"| E
-    G2["Laser Power mailbox<br/>Sent folder, read-only"] -->|"sent mails"| E
+    G2["Laser Power mailbox<br/>Inbox and Sent folder, read-only"] -->|"category mails, sent mails"| E
     E -->|"POST, with the key"| X["POST API<br/>(section 9)"]
     S -->|"sales register"| E
     E <-->|"mails, attachments, rows"| P
@@ -290,7 +314,7 @@ flowchart LR
 | `src/gmail/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
 | `src/gmail/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
 | `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. |
-| **`src/laserpower/`: the Laser Power mailbox** | The work on the `flow = "laserpower"` mailboxes: finds the mails in Sent that went to the `sent_to` addresses and gives each to the POST API (section 9). |
+| **`src/laserpower/`: the Laser Power mailbox** | The work on the `flow = "laserpower"` mailboxes: saves the Inbox mails whose subject fits a category, and saves the mails in Sent that went to the `sent_to` addresses and gives each to the POST API (section 9). |
 | `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
 
 ### Two mailboxes, two folders
@@ -298,7 +322,7 @@ flowchart LR
 Every `[[mailbox]]` block in `config.toml` belongs to one flow, and each flow has its own code folder.
 
 - `flow = "gmail"` (also when the line is missing): the mails are sales enquiries. Each gets its register row, and the GTP feed can give it out.
-- `flow = "laserpower"`: the mails this mailbox sent to the `sent_to` addresses go to a POST API (section 9). None of its mails are saved, none gets a register row or an LLM call, and the GTP feed never gives them out.
+- `flow = "laserpower"`: the mails this mailbox sent to the `sent_to` addresses go to a POST API, and its Inbox mails that fit a category are saved (section 9). Its mails are only kept: none gets a register row or an LLM call, and the GTP feed never gives them out.
 
 All mailboxes are checked in every cycle, one after the other, and a failure in one does not stop the others. Each keeps its own record of what was already read or sent.
 

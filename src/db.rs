@@ -121,17 +121,20 @@ pub fn set_last_uid(db: &mut Client, mailbox: &str, folder: &str, uidvalidity: u
 }
 
 /// Saves the mail and its attachments together. Returns false when this mail was already saved.
-pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[u8]) -> Result<bool> {
+/// `category` None: a sales mail, it waits for the analysis step ('pending'). With a category (the Laser Power step
+/// already knows it) the mail is only kept: status 'saved', no step picks it up.
+pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[u8], category: Option<&str>) -> Result<bool> {
     // One transaction, so a mail is never stored without its attachments.
     let mut tx = db.transaction()?;
     let row = tx.query_opt(
-        "INSERT INTO emails (mailbox, folder, message_id, thread_id, in_reply_to, sender, subject, sent_at, body_text, body_html, raw)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp(($8::bigint)::double precision), $9, $10, $11)
+        "INSERT INTO emails (mailbox, folder, message_id, thread_id, in_reply_to, sender, subject, sent_at, body_text, body_html, raw, category, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp(($8::bigint)::double precision), $9, $10, $11,
+                 $12, CASE WHEN $12::text IS NULL THEN 'pending' ELSE 'saved' END)
          ON CONFLICT (mailbox, raw_hash) DO NOTHING
          RETURNING id",
         &[
             &mailbox, &folder, &mail.message_id, &mail.thread_id, &mail.in_reply_to, &mail.sender,
-            &mail.subject, &mail.sent_at, &mail.body_text, &mail.body_html, &raw,
+            &mail.subject, &mail.sent_at, &mail.body_text, &mail.body_html, &raw, &category,
         ],
     )?;
     let Some(row) = row else { return Ok(false) };
@@ -319,9 +322,9 @@ mod tests {
         // First mail of a chain.
         let raw = b"From: a@b.com\r\nMessage-ID: <first@b.com>\r\nDate: Thu, 10 Dec 2026 10:30:00 +0530\r\n\r\nhi\r\n";
         let mail = parse(raw).unwrap();
-        assert!(save(&mut db, "test@local", "INBOX", &mail, raw).unwrap());
+        assert!(save(&mut db, "test@local", "INBOX", &mail, raw, None).unwrap());
         // the same mail seen again in Trash is not saved twice
-        assert!(!save(&mut db, "test@local", "Trash", &mail, raw).unwrap());
+        assert!(!save(&mut db, "test@local", "Trash", &mail, raw, None).unwrap());
 
         // A reply with one attachment: a new row in the same thread.
         let raw_reply = b"From: a@b.com\r\nMessage-ID: <second@b.com>\r\nIn-Reply-To: <ours@x.com>\r\n\
@@ -331,7 +334,14 @@ mod tests {
             --XX\r\nContent-Type: application/pdf; name=\"q.pdf\"\r\nContent-Disposition: attachment; filename=\"q.pdf\"\r\n\
             Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--XX--\r\n";
         let reply = parse(raw_reply).unwrap();
-        assert!(save(&mut db, "test@local", "INBOX", &reply, raw_reply).unwrap());
+        assert!(save(&mut db, "test@local", "INBOX", &reply, raw_reply, None).unwrap());
+
+        // A mail saved with its category (the Laser Power step) is kept as it is: it never waits for the analysis step.
+        let raw_kept = b"From: a@b.com\r\nSubject: RA notice\r\nMessage-ID: <kept@b.com>\r\nDate: Sat, 12 Dec 2026 10:30:00 +0530\r\n\r\nhi\r\n";
+        assert!(save(&mut db, "test@local", "INBOX", &parse(raw_kept).unwrap(), raw_kept, Some("reverse_auction")).unwrap());
+        let kept = db.query_one("SELECT status, category FROM emails WHERE mailbox = 'test@local' AND message_id = 'kept@b.com'", &[]).unwrap();
+        assert_eq!((kept.get::<_, String>(0).as_str(), kept.get::<_, String>(1).as_str()), ("saved", "reverse_auction"));
+        db.execute("DELETE FROM emails WHERE mailbox = 'test@local' AND message_id = 'kept@b.com'", &[]).unwrap();
 
         let rows = db
             .query(

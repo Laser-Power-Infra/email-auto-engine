@@ -84,7 +84,7 @@ foreach ($item in Read-Sheet $ItemSheet ([ordered]@{ docket = 'DOCKET NO.'; qty 
     $itemsOf[$item.docket].qty += [double]("0" + ([string]$item.qty -replace '[^\d.]', ''))
 }
 
-$sql = "select coalesce(json_agg(t), '[]') from (select id, sender, subject, to_char(sent_at at time zone 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI') as sent, status, category, entry_proposed as p from emails where sent_at >= '$day' order by sent_at, id) t"
+$sql = "select coalesce(json_agg(t), '[]') from (select id, sender, subject, to_char(sent_at at time zone 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI') as sent, status, category, entry_proposed as p from emails where sent_at >= '$day' and status <> 'saved' order by sent_at, id) t"
 $json = if ($DbContainer) { docker exec -i $DbContainer psql -U $DbUser -d email_engine -At -c $sql | Out-String }
     else { docker compose exec -T db psql -U postgres -d email_engine -At -c $sql | Out-String }
 if ($LASTEXITCODE -ne 0) { throw 'could not read the database (is Docker running?)' }

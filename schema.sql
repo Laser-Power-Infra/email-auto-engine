@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS emails (
     body_html  TEXT,
     raw        BYTEA NOT NULL,         -- the full original mail, attachments included
     raw_hash   BYTEA GENERATED ALWAYS AS (sha256(raw)) STORED,
-    status     TEXT NOT NULL DEFAULT 'pending',  -- the analysis step picks up 'pending' rows
+    status     TEXT NOT NULL DEFAULT 'pending',  -- the analysis step picks up 'pending' rows; 'saved' = a Laser Power mail, only kept
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- the same mail seen in Inbox and later in Trash is saved once
     UNIQUE (mailbox, raw_hash)
@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS emails (
 ALTER TABLE emails
     ADD COLUMN IF NOT EXISTS thread_id      TEXT,   -- Gmail's thread id (hex, as the Gmail API shows it); same for a mail and its replies
     ADD COLUMN IF NOT EXISTS in_reply_to    TEXT,   -- empty = new conversation, filled = a reply
-    ADD COLUMN IF NOT EXISTS category       TEXT,   -- chosen by the analysis step
+    ADD COLUMN IF NOT EXISTS category       TEXT,   -- chosen by the analysis step; for a Laser Power mail: its category from config.toml, or 'send_armouring'
     ADD COLUMN IF NOT EXISTS analysis       JSONB,  -- full answer of the analysis step
     ADD COLUMN IF NOT EXISTS analysed_at    TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS attempts       INT NOT NULL DEFAULT 0,
@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS folder_state (
 );
 
 -- The Laser Power step (src/laserpower): one note per mail of a Sent folder that was given to the POST API.
--- Only this note is kept; the mail itself is never saved.
+-- The mail itself is in `emails`, category 'send_armouring'.
 CREATE TABLE IF NOT EXISTS relayed (
     mailbox     TEXT NOT NULL,
     folder      TEXT NOT NULL,

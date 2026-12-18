@@ -248,7 +248,7 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
             // The server search matches loosely, so check the real From address here.
             Some(mut mail) if sender_allowed(&mail.sender, &mb.senders) => {
                 mail.thread_id = thread_ids.get(uid).cloned().or(mail.thread_id);
-                let fresh = db::save(db, &mb.address, folder, &mail, raw)?;
+                let fresh = db::save(db, &mb.address, folder, &mail, raw, None)?;
                 saved += usize::from(fresh);
                 lines.push(log_line(at, if fresh { "saved" } else { "not saved, it is already in the database" }, &mail));
             }

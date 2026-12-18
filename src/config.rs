@@ -9,7 +9,7 @@ pub struct Config {
     pub smartsheet: Option<Smartsheet>,
     /// With this block an LLM is asked for an item list the rules could not read. Without it no LLM is used at all.
     pub analysis: Option<Analysis>,
-    /// With this block the Laser Power step sends the listed sent mails to a POST API. Without it those mailboxes are not read.
+    /// With this block the Laser Power step sends the listed sent mails to a POST API. Without it the Sent folder is not read.
     pub laserpower: Option<Laserpower>,
 }
 
@@ -29,8 +29,19 @@ pub enum Flow {
     /// Sales enquiries: the register rows and the GTP feed (src/gmail).
     #[default]
     Gmail,
-    /// The Laser Power mailbox (src/laserpower): the mails it sent to the `sent_to` addresses go to a POST API. Nothing is saved.
+    /// The Laser Power mailbox (src/laserpower): the mails it sent to the `sent_to` addresses go to a POST API,
+    /// and the Inbox mails of its `categories` are saved.
     Laserpower,
+}
+
+/// One kind of Inbox mail a Laser Power mailbox saves.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Category {
+    /// Saved with the mail (column `category`).
+    pub name: String,
+    /// A mail belongs to the category when its subject holds one of these as whole words; capitals do not matter.
+    pub words: Vec<String>,
 }
 
 /// The mailboxes of one flow.
@@ -97,6 +108,9 @@ pub struct Mailbox {
     /// flow "laserpower": mails of the Sent folder that went to one of these (To, Cc or Bcc) are sent to the API.
     #[serde(default)]
     pub sent_to: Vec<String>,
+    /// flow "laserpower": Inbox mails whose subject fits one of these are saved under its name. The first that fits wins.
+    #[serde(default)]
+    pub categories: Vec<Category>,
     /// "YYYY-MM-DD": the first run reads the mails from this date on. Without it the engine works in real time:
     /// only mails that arrive after its first start are read.
     pub since: Option<String>,
@@ -149,14 +163,27 @@ fn from_text(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
                 if !mb.include_inbox && !mb.include_trash {
                     return Err(format!("{}: include_inbox and include_trash are both false, so nothing would be read", mb.address).into());
                 }
-                if !mb.sent_to.is_empty() {
-                    return Err(format!("{}: sent_to is only for a mailbox with flow = \"laserpower\"", mb.address).into());
+                if !mb.sent_to.is_empty() || !mb.categories.is_empty() {
+                    return Err(format!("{}: sent_to and categories are only for a mailbox with flow = \"laserpower\"", mb.address).into());
                 }
             }
             Flow::Laserpower => {
                 // The start date is asked for on purpose: this folder can hold years of mail.
                 if mb.sent_to.is_empty() || mb.since.is_none() {
                     return Err(format!("{}: flow \"laserpower\" needs a sent_to list and a since date", mb.address).into());
+                }
+                for c in &mb.categories {
+                    // A word without a letter or digit would fit every subject.
+                    let no_words = c.words.is_empty() || c.words.iter().any(|w| !w.chars().any(char::is_alphanumeric));
+                    if c.name.trim().is_empty() || c.name == crate::laserpower::SENT_CATEGORY || no_words {
+                        return Err(format!(
+                            "{}: category {:?} needs a name (not \"{}\", that is the name of the sent mails) and words with letters",
+                            mb.address,
+                            c.name,
+                            crate::laserpower::SENT_CATEGORY
+                        )
+                        .into());
+                    }
                 }
             }
         }
@@ -200,7 +227,12 @@ mod tests {
         assert!(!refused(text.replace("\"laserpower\"", "\"sales\"")).is_empty());
         // A Laser Power mailbox without its start date or its list, and a sales mailbox with such a list, are refused.
         assert!(refused(text.replace("since         = \"2026-12-15\"", "")).contains("needs a sent_to list and a since date"));
-        assert!(refused(text.replace("flow          = \"laserpower\"", "senders = [\"a@b.com\"]")).contains("sent_to is only for"));
+        assert!(refused(text.replace("flow          = \"laserpower\"", "senders = [\"a@b.com\"]")).contains("are only for"));
+        // Its Inbox categories, in the order written. One named like the sent mails, or with a word that fits everything, is refused.
+        let names = |cfg: &super::Config| cfg.mailbox[1].categories.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&cfg), ["reverse_auction", "tender_clarification"]);
+        assert!(refused(text.replace("\"reverse_auction\"", "\"send_armouring\"")).contains("needs a name"));
+        assert!(refused(text.replace("\"Required document\"", "\"-\"")).contains("needs a name"));
         // The POST API is switched off in the example; its block must load once the marks are taken away, and needs a web address.
         assert!(cfg.laserpower.is_none());
         let on = text.replace("# [laserpower]", "[laserpower]").replace("# post_url", "post_url").replace("# api_key_env    = \"LASERPOWER", "api_key_env    = \"LASERPOWER");

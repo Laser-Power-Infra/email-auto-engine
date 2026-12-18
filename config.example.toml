@@ -21,17 +21,23 @@ senders = [
     "@customer.in",
 ]
 
-# A Laser Power mailbox: the mails it SENT to the `sent_to` addresses (To, Cc or Bcc) go to a POST API, with their files.
-# None of its mails are saved, and none gets a register row. See README "Laser Power: sent mails to a POST API".
+# A Laser Power mailbox: the mails it SENT to the `sent_to` addresses (To, Cc or Bcc) go to a POST API, with their files,
+# and are saved as category "send_armouring". None of its mails gets a register row. See README "Laser Power".
 [[mailbox]]
 address       = "someone@laserpowerinfra.com"
 flow          = "laserpower"
 host          = "imap.gmail.com"
 password_env  = "MAILBOX_B_PASSWORD"
 sent_to       = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
-since         = "2026-12-15"           # start date, needed: sent mails older than this are not sent to the API
+since         = "2026-12-15"           # start date, needed: mails older than this are not read
+# Optional: INBOX mails whose subject holds one of the words (whole words, capitals do not matter) are saved under the
+# name. They are not sent to the API. A subject that fits two categories gets the first one.
+categories = [
+    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"] },
+    { name = "tender_clarification", words = ["Clarification", "Required document"] },
+]
 
-# The POST API of the Laser Power mailboxes, switched off here: without this block those mailboxes are not read at all.
+# The POST API of the Laser Power mailboxes, switched off here: without this block their Sent folder is not read.
 # To switch it on, remove the "# " in front of the three lines below.
 # [laserpower]
 # post_url       = "https://your-server/api/laserpower/sent-mail"

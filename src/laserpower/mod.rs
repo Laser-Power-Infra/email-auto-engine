@@ -1,9 +1,11 @@
-//! The work on a Laser Power mailbox (flow "laserpower" in config.toml): every mail in its Sent folder that went to
-//! one of the `sent_to` addresses is given to a POST API, with its files. The mail itself is never saved; only a
-//! note that it was sent is kept (table `relayed`). These mails never go to the sales register step (src/gmail)
-//! and never leave through the GTP feed.
+//! The work on a Laser Power mailbox (flow "laserpower" in config.toml), two steps:
+//! - Inbox: a mail whose subject fits one of the mailbox's `categories` is saved under that category.
+//! - Sent: every mail that went to one of the `sent_to` addresses is saved as "send_armouring" and given to a
+//!   POST API, with its files. A note per mail says how the sending went (table `relayed`).
+//!
+//! The saved mails never go to the sales register step (src/gmail) and never leave through the GTP feed.
 
-use crate::config::{Laserpower, Mailbox};
+use crate::config::{Category, Laserpower, Mailbox};
 use crate::db::{self, SentFolder};
 use crate::fetch::{self, Parsed};
 use base64::Engine;
@@ -18,6 +20,73 @@ const PER_CYCLE: usize = 25;
 /// Google blocks an account's IMAP for about a day after 2,500 MB of downloads in a day. Stay well under it:
 /// the mailbox's owner may use the same allowance with a mail program.
 const MAX_BYTES_PER_DAY: i64 = 1_500_000_000;
+/// The category the sent mails are saved under.
+pub const SENT_CATEGORY: &str = "send_armouring";
+
+/// The text as lower-case words with a space around each: "Fwd: RA-2" -> " fwd ra 2 ".
+fn words(text: &str) -> String {
+    let lower = text.to_lowercase();
+    format!(" {} ", lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" "))
+}
+
+/// The first category that has one of its words in the subject, as whole words ("RA" is not in "Rate").
+fn category<'a>(list: &'a [Category], subject: &str) -> Option<&'a str> {
+    let subject = words(subject);
+    list.iter().find(|c| c.words.iter().any(|word| subject.contains(&words(word)))).map(|c| c.name.as_str())
+}
+
+/// "MM-DD HH:MM" of the mail on the office clock, for a log line.
+fn when(mail: &Parsed) -> String {
+    mail.sent_at.map_or(String::from("(no time) "), fetch::clock)
+}
+
+/// Saves the Inbox mails that arrived since the last look and whose subject fits a category. Returns how many were saved.
+fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
+    const FOLDER: &str = "INBOX";
+    // EXAMINE opens the folder read-only and BODY.PEEK does not mark mails as read.
+    let info = session.examine(FOLDER)?;
+    let validity = info.uid_validity.ok_or("mail server did not report UIDVALIDITY")?;
+    // Never looked at, or renumbered by the server: from the start date on. A mail saved before is not saved twice.
+    let last = db::last_uid(db, &mb.address, FOLDER, validity)?.unwrap_or(0);
+    let since = mb.since.as_deref().and_then(crate::config::imap_date).ok_or("since date is missing")?;
+    // "n:*" always returns the newest mail, even one older than n.
+    let new: BTreeSet<u32> = session.uid_search(format!("UID {}:* SINCE {since}", last + 1))?.into_iter().filter(|uid| *uid > last).collect();
+    // Only the headers of the new mails are read; a mail is downloaded in full when its subject fits.
+    let mut picked = Vec::new();
+    for piece in new.iter().map(u32::to_string).collect::<Vec<_>>().chunks(200) {
+        for f in session.uid_fetch(piece.join(","), "(UID BODY.PEEK[HEADER])")?.iter() {
+            let subject = f.header().and_then(fetch::parse).and_then(|mail| mail.subject);
+            if let (Some(uid), Some(name)) = (f.uid, subject.as_deref().and_then(|s| category(&mb.categories, s))) {
+                picked.push((uid, name));
+            }
+        }
+    }
+    let uids: BTreeSet<u32> = picked.iter().map(|(uid, _)| *uid).collect();
+    let threads = if !uids.is_empty() && fetch::has_gmail_ids(session)? { fetch::fetch_gmail_thread_ids(mb, FOLDER, &uids)? } else { Default::default() };
+    if !new.is_empty() {
+        println!("[{}] {} {FOLDER}: {} mail(s) arrived since the last check, {} with a category", fetch::now(), mb.address, new.len(), picked.len());
+    }
+    let mut saved = 0;
+    // shortcut: these downloads are not counted for the daily limit of the Sent step; a few mails a day fit a category,
+    // count them if the word lists ever get wide
+    for (uid, name) in picked {
+        let fetched = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")?;
+        let Some((raw, mut mail)) = fetched.iter().find_map(|f| f.body()).and_then(|raw| Some((raw, fetch::parse(raw)?))) else {
+            eprintln!("{} {FOLDER} mail {uid}: could not be read, skipped", mb.address);
+            continue;
+        };
+        mail.thread_id = threads.get(&uid).cloned().or(mail.thread_id);
+        let fresh = db::save(db, &mb.address, FOLDER, &mail, raw, Some(name))?;
+        saved += usize::from(fresh);
+        let what = if fresh { "saved" } else { "not saved, it is already in the database" };
+        println!("    {}  {what}, {name}: {} | {}", when(&mail), mail.sender, mail.subject.as_deref().unwrap_or("(no subject)"));
+    }
+    // Moved only after every mail above was saved, so a failed run is tried again.
+    // uid_next was read before the search, so a mail arriving meanwhile is seen next time.
+    let newest = info.uid_next.map_or(new.last().copied().unwrap_or(last), |next| next - 1);
+    db::set_last_uid(db, &mb.address, FOLDER, validity, newest.max(last))?;
+    Ok(saved)
+}
 
 /// The Sent folder, its numbering, and the numbers of its mails that went to a `sent_to` address since the start date.
 fn matching(session: &mut fetch::Session, mb: &Mailbox) -> Result<(String, u32, BTreeSet<u32>)> {
@@ -42,7 +111,13 @@ pub fn check(mb: &Mailbox) -> Result<String> {
     let mut session = fetch::connect(mb)?;
     let (folder, _, uids) = matching(&mut session, mb)?;
     session.logout().ok();
-    Ok(format!("login OK, Sent folder: {folder}, {} mail(s) to the `sent_to` addresses since {}", uids.len(), mb.since.as_deref().unwrap_or("")))
+    let names: Vec<&str> = mb.categories.iter().map(|c| c.name.as_str()).collect();
+    Ok(format!(
+        "login OK, Sent folder: {folder}, {} mail(s) to the `sent_to` addresses since {}, Inbox categories: {}",
+        uids.len(),
+        mb.since.as_deref().unwrap_or(""),
+        if names.is_empty() { "none".to_string() } else { names.join(", ") }
+    ))
 }
 
 /// The mails to send now: the ones not done yet, newest first, a cycle's worth.
@@ -111,11 +186,27 @@ fn post(agent: &ureq::Agent, cfg: &Laserpower, key: &str, body: &Value) -> Outco
     }
 }
 
-/// Sends the mails of one mailbox that are not sent yet, and returns how many went. Reads the mailbox read-only.
-pub fn run(cfg: &Laserpower, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
-    let key = std::env::var(&cfg.api_key_env).map_err(|_| format!("{} is not set (put it in .env)", cfg.api_key_env))?;
+/// One cycle on a Laser Power mailbox: the Inbox step when the mailbox has categories, the Sent step when config.toml
+/// has the `[laserpower]` block. Returns how many mails were saved from the Inbox or sent. Reads the mailbox read-only.
+pub fn run(api: Option<&Laserpower>, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
+    if api.is_none() && mb.categories.is_empty() {
+        return Ok(0);
+    }
     let mut session = fetch::connect(mb)?;
-    let (folder, uidvalidity, matching) = matching(&mut session, mb)?;
+    let saved = if mb.categories.is_empty() { Ok(0) } else { inbox(&mut session, mb, db) };
+    let sent = api.map_or(Ok(0), |api| relay(api, &mut session, mb, db));
+    session.logout().ok();
+    // A failure in one step does not stop the other; both are reported.
+    match (saved, sent) {
+        (Err(inbox), Err(sent)) => Err(format!("{inbox}; {sent}").into()),
+        (saved, sent) => Ok(saved? + sent?),
+    }
+}
+
+/// The Sent step: saves and sends the mails that are not sent yet, and returns how many went.
+fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
+    let key = std::env::var(&cfg.api_key_env).map_err(|_| format!("{} is not set (put it in .env)", cfg.api_key_env))?;
+    let (folder, uidvalidity, matching) = matching(session, mb)?;
     let at = SentFolder { mailbox: &mb.address, folder: &folder, uidvalidity };
     // A mail that already killed the engine three times is set aside, so the others are sent.
     for uid in db::relay_give_up(db, &at)? {
@@ -123,11 +214,10 @@ pub fn run(cfg: &Laserpower, mb: &Mailbox, db: &mut postgres::Client) -> Result<
     }
     let todo = pick(&matching, &db::relay_done(db, &at)?.into_iter().collect());
     if todo.is_empty() {
-        session.logout().ok();
         return Ok(0);
     }
     println!("[{}] {} {folder}: {} mail(s) to send to the API", fetch::now(), mb.address, todo.len());
-    let threads = if fetch::has_gmail_ids(&mut session)? { fetch::fetch_gmail_thread_ids(mb, &folder, &todo.iter().copied().collect())? } else { Default::default() };
+    let threads = if fetch::has_gmail_ids(session)? { fetch::fetch_gmail_thread_ids(mb, &folder, &todo.iter().copied().collect())? } else { Default::default() };
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(300)))
@@ -147,7 +237,7 @@ pub fn run(cfg: &Laserpower, mb: &Mailbox, db: &mut postgres::Client) -> Result<
         // BODY.PEEK does not mark the mail as read.
         let fetched = session.uid_fetch(uid.to_string(), "(UID BODY.PEEK[])")?;
         let raw = fetched.iter().find_map(|f| f.body()).unwrap_or_default();
-        let Some(mail) = fetch::parse(raw) else {
+        let Some(mut mail) = fetch::parse(raw) else {
             db::relay_note(db, &at, uid, raw.len(), Some("could not be read as a mail"), None, None)?;
             println!("    mail number {uid}: could not be read as a mail, not sent");
             continue;
@@ -157,7 +247,11 @@ pub fn run(cfg: &Laserpower, mb: &Mailbox, db: &mut postgres::Client) -> Result<
             db::relay_note(db, &at, uid, raw.len(), Some("not sent: it did not go to a `sent_to` address"), mail.message_id.as_deref(), mail.subject.as_deref())?;
             continue;
         }
-        let line = |what: &str| println!("    {}  {what} | {}", mail.sent_at.map_or(String::from("(no time) "), fetch::clock), mail.subject.as_deref().unwrap_or("(no subject)"));
+        // Gmail's own thread id when the server gives it, in the database and for the API.
+        mail.thread_id = threads.get(&uid).cloned().or(mail.thread_id);
+        // Kept in the database before the sending, so it is there whatever the API answers. Never saved twice.
+        db::save(db, &mb.address, &folder, &mail, raw, Some(SENT_CATEGORY))?;
+        let line = |what: &str| println!("    {}  {what} | {}", when(&mail), mail.subject.as_deref().unwrap_or("(no subject)"));
         let body = payload(&mb.address, &folder, threads.get(&uid).map(String::as_str), &mail);
         match post(&agent, cfg, &key, &body) {
             Outcome::Sent => {
@@ -173,12 +267,10 @@ pub fn run(cfg: &Laserpower, mb: &Mailbox, db: &mut postgres::Client) -> Result<
             }
             Outcome::Wait(why) => {
                 db::relay_note(db, &at, uid, raw.len(), None, mail.message_id.as_deref(), mail.subject.as_deref())?;
-                session.logout().ok();
                 return Err(format!("{sent} mail(s) sent to the API, the rest wait: {why}").into());
             }
         }
     }
-    session.logout().ok();
     Ok(sent)
 }
 
@@ -209,6 +301,29 @@ mod tests {
         assert_eq!(sent["files"], json!([{ "name": "q.pdf", "content_type": "application/pdf", "size": 9, "inline": false, "content_base64": "JVBERi0xLjQK" }]));
         // Without Gmail's thread id the one worked out from the mail's own headers is given.
         assert_eq!(payload("puja@us.com", "Sent", None, &mail)["thread_id"], "m1@us.com");
+    }
+
+    #[test]
+    fn category_by_the_words_of_the_subject() {
+        let list: Vec<Category> = [("reverse_auction", vec!["RA", "Reverse Auction", "Auction"]), ("tender_clarification", vec!["Clarification", "Required document"])]
+            .into_iter()
+            .map(|(name, words)| Category { name: name.into(), words: words.into_iter().map(String::from).collect() })
+            .collect();
+        let of = |subject: &str| category(&list, subject);
+        // Real subjects of the mailbox.
+        assert_eq!(of("REVERSE AUCTION for Award of work for RATE CONTRACT FOR SUPPLY OF CABLE"), Some("reverse_auction"));
+        assert_eq!(of("Auction:4000003233-TRG_AUC_SUPP_1.1KV_2Cx25Sqmm_Cbl"), Some("reverse_auction"));
+        assert_eq!(of("Laser Power & Infra Pvt Ltd : Auction Start Notification"), Some("reverse_auction"));
+        assert_eq!(of("Fwd: Clarification for procurement of 1.1 kV Aux Power & Control Cables"), Some("tender_clarification"));
+        assert_eq!(of("Re: Required  document for procurement of 1.1 kV Aux Power"), Some("tender_clarification"));
+        // Whole words only, capitals do not matter.
+        assert_eq!(of("Fwd: ra-2 for bid 8322783"), Some("reverse_auction"));
+        assert_eq!(of("Rate Contract for supply of different size of AB Cable"), None);
+        assert_eq!(of("Mail from Brpl Eauction"), None);
+        assert_eq!(of("Document required"), None);
+        assert_eq!(of(""), None);
+        // A subject that fits two categories gets the first one of the list.
+        assert_eq!(of("Clarification on the reverse auction"), Some("reverse_auction"));
     }
 
     #[test]

@@ -81,8 +81,9 @@ fn estimate(cfg: &config::Config) -> bool {
     result.map_err(|e| eprintln!("estimate: {}", full(e.as_ref()))).is_ok()
 }
 
-/// One cycle: saves the new mails of the gmail-flow mailboxes, sends the sent mails of the laserpower-flow mailboxes to
-/// their API, then works out the register rows of the waiting gmail-flow mails. A failure in one mailbox does not stop the others.
+/// One cycle: saves the new mails of the gmail-flow mailboxes, saves the category mails of the laserpower-flow mailboxes and
+/// sends their sent mails to the API, then works out the register rows of the waiting gmail-flow mails.
+/// A failure in one mailbox does not stop the others.
 fn cycle(cfg: &config::Config) -> bool {
     let url = std::env::var("DATABASE_URL").unwrap_or_default();
     // Connect fresh each cycle, so a database restart only costs one cycle.
@@ -95,13 +96,11 @@ fn cycle(cfg: &config::Config) -> bool {
     };
     let mut ok = true;
     for mb in &cfg.mailbox {
-        let result = match (mb.flow, &cfg.laserpower) {
+        let result = match mb.flow {
             // fetch prints what arrived in each folder, and why each mail was saved or not.
-            (config::Flow::Gmail, _) => fetch::run(mb, &mut db),
-            // Prints each mail it gives to the API. Before the sales register step, which can take minutes.
-            (config::Flow::Laserpower, Some(api)) => laserpower::run(api, mb, &mut db),
-            // Without a [laserpower] block the mailbox is not read at all.
-            (config::Flow::Laserpower, None) => Ok(0),
+            config::Flow::Gmail => fetch::run(mb, &mut db),
+            // Prints each mail it saves or gives to the API. Before the sales register step, which can take minutes.
+            config::Flow::Laserpower => laserpower::run(cfg.laserpower.as_ref(), mb, &mut db),
         };
         if let Err(e) = result {
             eprintln!("{}: {}", mb.address, full(e.as_ref()));
