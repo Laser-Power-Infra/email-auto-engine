@@ -42,6 +42,7 @@ fn pdf(data: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
+
 fn excel(data: &[u8]) -> Result<String, String> {
     let mut book = calamine::open_workbook_auto_from_rs(std::io::Cursor::new(data.to_vec())).map_err(|e| format!("the Excel file could not be read: {e}"))?;
     let mut text = String::new();
