@@ -42,6 +42,10 @@ pub struct Category {
     pub name: String,
     /// A mail belongs to the category when its subject holds one of these as whole words; capitals do not matter.
     pub words: Vec<String>,
+    /// A mail whose sender address holds one of these texts never gets the category ("superprocure": its
+    /// auction notices are about transport).
+    #[serde(default)]
+    pub not_from: Vec<String>,
 }
 
 /// The mailboxes of one flow.
@@ -175,6 +179,10 @@ fn from_text(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
                 for c in &mb.categories {
                     // A word without a letter or digit would fit every subject.
                     let no_words = c.words.is_empty() || c.words.iter().any(|w| !w.chars().any(char::is_alphanumeric));
+                    // An empty text is in every address: it would leave out every mail.
+                    if c.not_from.iter().any(|text| text.trim().is_empty()) {
+                        return Err(format!("{}: category {:?} has an empty not_from entry", mb.address, c.name).into());
+                    }
                     if c.name.trim().is_empty() || c.name == crate::laserpower::SENT_CATEGORY || no_words {
                         return Err(format!(
                             "{}: category {:?} needs a name (not \"{}\", that is the name of the sent mails) and words with letters",
@@ -233,6 +241,9 @@ mod tests {
         assert_eq!(names(&cfg), ["reverse_auction", "tender_clarification"]);
         assert!(refused(text.replace("\"reverse_auction\"", "\"send_armouring\"")).contains("needs a name"));
         assert!(refused(text.replace("\"Required document\"", "\"-\"")).contains("needs a name"));
+        // The senders a category leaves out; an empty one would leave out every mail.
+        assert_eq!(cfg.mailbox[1].categories[0].not_from, ["superprocure"]);
+        assert!(refused(text.replace("\"superprocure\"", "\" \"")).contains("empty not_from"));
         // The POST API is switched off in the example; its block must load once the marks are taken away, and needs a web address.
         assert!(cfg.laserpower.is_none());
         let on = text.replace("# [laserpower]", "[laserpower]").replace("# post_url", "post_url").replace("# api_key_env    = \"LASERPOWER", "api_key_env    = \"LASERPOWER");

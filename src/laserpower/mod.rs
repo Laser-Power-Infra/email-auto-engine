@@ -29,10 +29,13 @@ fn words(text: &str) -> String {
     format!(" {} ", lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" "))
 }
 
-/// The first category that has one of its words in the subject, as whole words ("RA" is not in "Rate").
-fn category<'a>(list: &'a [Category], subject: &str) -> Option<&'a str> {
+/// The first category that has one of its words in the subject, as whole words ("RA" is not in "Rate"),
+/// and does not leave the sender out.
+fn category<'a>(list: &'a [Category], subject: &str, sender: &str) -> Option<&'a str> {
     let subject = words(subject);
-    list.iter().find(|c| c.words.iter().any(|word| subject.contains(&words(word)))).map(|c| c.name.as_str())
+    let sender = sender.to_lowercase();
+    let fits = |c: &&Category| c.words.iter().any(|word| subject.contains(&words(word))) && !c.not_from.iter().any(|text| sender.contains(&text.trim().to_lowercase()));
+    list.iter().find(fits).map(|c| c.name.as_str())
 }
 
 /// "MM-DD HH:MM" of the mail on the office clock, for a log line.
@@ -55,8 +58,8 @@ fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) 
     let mut picked = Vec::new();
     for piece in new.iter().map(u32::to_string).collect::<Vec<_>>().chunks(200) {
         for f in session.uid_fetch(piece.join(","), "(UID BODY.PEEK[HEADER])")?.iter() {
-            let subject = f.header().and_then(fetch::parse).and_then(|mail| mail.subject);
-            if let (Some(uid), Some(name)) = (f.uid, subject.as_deref().and_then(|s| category(&mb.categories, s))) {
+            let name = f.header().and_then(fetch::parse).and_then(|mail| category(&mb.categories, mail.subject.as_deref()?, &mail.sender));
+            if let (Some(uid), Some(name)) = (f.uid, name) {
                 picked.push((uid, name));
             }
         }
@@ -307,13 +310,17 @@ mod tests {
     fn category_by_the_words_of_the_subject() {
         let list: Vec<Category> = [("reverse_auction", vec!["RA", "Reverse Auction", "Auction"]), ("tender_clarification", vec!["Clarification", "Required document"])]
             .into_iter()
-            .map(|(name, words)| Category { name: name.into(), words: words.into_iter().map(String::from).collect() })
+            .map(|(name, words)| Category { name: name.into(), words: words.into_iter().map(String::from).collect(), not_from: vec!["SuperProcure".into()] })
             .collect();
-        let of = |subject: &str| category(&list, subject);
+        let of = |subject: &str| category(&list, subject, "Brpl.Eauction@reliancegroupindia.com");
         // Real subjects of the mailbox.
         assert_eq!(of("REVERSE AUCTION for Award of work for RATE CONTRACT FOR SUPPLY OF CABLE"), Some("reverse_auction"));
         assert_eq!(of("Auction:4000003233-TRG_AUC_SUPP_1.1KV_2Cx25Sqmm_Cbl"), Some("reverse_auction"));
         assert_eq!(of("Laser Power & Infra Pvt Ltd : Auction Start Notification"), Some("reverse_auction"));
+        // The same subject from a sender the category leaves out (transport notices): no category, so it is not saved.
+        for sender in ["noreply@alerts.superprocure.com", "noreply@alerts2.superprocure.com"] {
+            assert_eq!(category(&list, "Laser Power & Infra Pvt Ltd : Auction Start Notification", sender), None);
+        }
         assert_eq!(of("Fwd: Clarification for procurement of 1.1 kV Aux Power & Control Cables"), Some("tender_clarification"));
         assert_eq!(of("Re: Required  document for procurement of 1.1 kV Aux Power"), Some("tender_clarification"));
         // Whole words only, capitals do not matter.

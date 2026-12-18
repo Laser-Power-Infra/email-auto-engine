@@ -79,7 +79,7 @@ jobs:
       - name: Sync docker-compose.yml and the matching script
         shell: powershell
         run: |
-          Copy-Item -Path "docker-compose.prod.yml" -Destination "D:/email-auto-engine/docker-compose.yml" -Force
+          Copy-Item -Path "docker-compose.yml" -Destination "D:/email-auto-engine/docker-compose.yml" -Force
           Copy-Item -Path "compare.ps1" -Destination "D:/email-auto-engine/compare.ps1" -Force
           Write-Host "Synced docker-compose.yml and compare.ps1 to D:/email-auto-engine/"
 

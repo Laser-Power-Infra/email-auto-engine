@@ -10,8 +10,30 @@ use gmail::{analyse, feed};
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// The settings of an env file, read the way Docker Compose reads one: `KEY=value` per line, quotes around a value
+/// taken off, spaces inside a value kept (an app password is pasted as "abcd efgh ijkl mnop").
+// shortcut: a comment after a value ("KEY=value # note") is taken as part of the value; put comments on their own line
+fn env_lines(text: &str) -> Vec<(&str, &str)> {
+    fn unquote(v: &str) -> Option<&str> {
+        ['"', '\''].iter().find_map(|q| v.strip_prefix(*q)?.strip_suffix(*q))
+    }
+    text.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key.trim(), unquote(value.trim()).unwrap_or(value.trim())))
+        .filter(|(key, _)| !key.is_empty())
+        .collect()
+}
+
 fn main() -> ExitCode {
-    dotenvy::dotenv().ok();
+    // `.env` of the folder the engine runs in. A setting that is already there (from Docker) wins.
+    for (key, value) in env_lines(&std::fs::read_to_string(".env").unwrap_or_default()) {
+        if std::env::var_os(key).is_none() {
+            // Safe here: nothing else runs yet, no other thread reads the settings.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
     let flag = |name: &str| std::env::args().any(|a| a == name);
     let cfg = match config::load("config.toml") {
         Ok(cfg) => cfg,
@@ -119,4 +141,16 @@ fn cycle(cfg: &config::Config) -> bool {
         }
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn env_file_as_people_write_it() {
+        let text = "# passwords\r\nMAIL_PASSWORD=abcd efgh ijkl mnop\r\nTOKEN=\"t0ken\"\r\n KEY = 'k e y' \r\n\r\nURL=postgres://u:p@host:5432/db?x=1\r\nnot a setting\r\nEMPTY=\r\n";
+        assert_eq!(
+            super::env_lines(text),
+            [("MAIL_PASSWORD", "abcd efgh ijkl mnop"), ("TOKEN", "t0ken"), ("KEY", "k e y"), ("URL", "postgres://u:p@host:5432/db?x=1"), ("EMPTY", "")]
+        );
+    }
 }

@@ -29,8 +29,11 @@ For a company (Google Workspace) mailbox the admin must allow IMAP and app passw
 
 ## 3. Test the access
 
+On a developer PC the engine is built and run from source inside the Rust image. Every command starts the same way (PowerShell, in the project folder):
+
 ```
-docker compose run --rm engine cargo run -- --check
+$run = "docker run --rm -v ""${PWD}:/app"" -v email_auto_engine_target:/app/target -v email_auto_engine_cargo:/usr/local/cargo/registry -w /app"
+iex "$run rust:1 cargo run -- --check"
 ```
 
 Prints one line per mailbox, for example `login OK, Gmail thread ids: yes, Trash folder: [Gmail]/Bin`. It reads and saves nothing.
@@ -39,19 +42,22 @@ Prints one line per mailbox, for example `login OK, Gmail thread ids: yes, Trash
 
 | What | Command |
 |---|---|
-| One cycle, then stop | `docker compose run --rm engine cargo run -- --once` |
-| With `[analysis]` on: see what the waiting mails would cost, without calling the LLM | `docker compose run --rm engine cargo run -- --estimate` |
-| Keep running (every `poll_seconds`) | `docker compose up -d` |
-| Watch what it does | `docker compose logs -f engine` |
-| Stop | `docker compose down` |
-| Tests | `docker compose run --rm engine cargo test -- --include-ignored` |
+| One cycle, then stop | `iex "$run rust:1 cargo run -- --once"` |
+| With `[analysis]` on: see what the waiting mails would cost, without calling the LLM | `iex "$run rust:1 cargo run -- --estimate"` |
+| Tests | `iex "$run rust:1 cargo test"` |
 
-`docker-compose.yml` points the engine at the Postgres container it starts. To use another database, change `DATABASE_URL` there.
+**The database.** The engine saves in the database that `DATABASE_URL` in `.env` names, and in no other. No database is started on the PC. The address must be one Docker can reach (the server's address, not `localhost`). This is the same database the server engine works on: a run from a PC saves real data there.
+
+**The tests that need real services** are left out of `cargo test`: two write test rows in a database, one reads the real sheet. They take their settings from the environment, not from `.env`. Give the database tests a Postgres of their own, never the real one: `iex "$run --network <its network> -e DATABASE_URL=postgres://<user>:<password>@<test host>/email_engine -e SMARTSHEET_API_TOKEN=<token> rust:1 cargo test -- --include-ignored"`.
+
+**Keep running.** That is the server's job (section 7). `docker-compose.yml` is the server's file, in the same shape as the other ET_Dashboard projects: it runs the image GitHub builds, with `.env.production` and `config.toml` next to it.
 
 ## 5. Look at the data
 
+Open the database of `DATABASE_URL` with any Postgres program. On the server:
+
 ```
-docker compose exec db psql -U postgres -d email_engine
+docker exec -it postgres psql -U <user> -d email_engine
 ```
 
 ```sql
@@ -83,15 +89,17 @@ FROM emails WHERE usage IS NOT NULL GROUP BY 1, 2 ORDER BY 1;
 
 With a `[smartsheet]` block in `config.toml`, the engine saves the register row and item rows each enquiry would become (`emails.entry_proposed`). Nothing is written to Smartsheet.
 
+On the server, in `D:/email-auto-engine` (the script reads the database through its container there):
+
 ```
-.\compare.ps1 -Since 2026-12-02
+.\compare.ps1 -Since 2026-12-02 -DbUser <user>
 ```
 
 This reads the rows people made in the two sheets since that date, matches them with the saved mails (by Reference No, then by subject and customer email), prints how many values are the same, and writes every row to `compare.csv`. The file holds customer data and is not committed.
 
 ## 7. Run on the server (dry run)
 
-The server runs the same engine from an image that GitHub Actions builds (`.github/workflows/deploy.yml`): every push to `main` runs the unit tests, builds `ghcr.io/laser-power-infra/email-auto-engine`, and the server's self-hosted runner pulls it into `D:/email-auto-engine` (`docker-compose.prod.yml`). The heavy build never runs on a developer PC.
+The server runs the same engine from an image that GitHub Actions builds (`.github/workflows/deploy.yml`): every push to `main` runs the unit tests, builds `ghcr.io/laser-power-infra/email-auto-engine`, and the server's self-hosted runner pulls it into `D:/email-auto-engine` (`docker-compose.yml`). The heavy build never runs on a developer PC.
 
 It is a **dry run**: nothing is written to Smartsheet. For every mail that becomes a row, the console shows what the entry form would send: its fields, one per line, with the files it carries, and the item rows as a table (the item name last, so the columns stay in line). A field the engine does not fill (the Docket No is Smartsheet's own number, the UIC box stays unchecked) is left empty.
 
@@ -138,7 +146,7 @@ Once, by hand, on the server:
 |---|---|
 | Watch it | `docker compose logs -f email-auto-engine` |
 | Only the row headers, with WRITE or HOLD | `docker compose logs email-auto-engine \| Select-String "\[mail "` |
-| Match with what people entered | `.\compare.ps1 -Since 2026-12-15 -DbContainer postgres -DbUser <user>` |
+| Match with what people entered | `.\compare.ps1 -Since 2026-12-15 -DbUser <user>` |
 | Stop / start | `docker compose stop email-auto-engine` / `docker compose up -d` |
 
 ## 8. GTP feed
@@ -170,7 +178,7 @@ AUTO GTP asks the engine for the mails and files of one docket. The feed only re
 - **`files`** leaves out pictures placed inside the body (logos). A file that a reminder forwards again (same name and size) is listed once.
 - **Limits.** Only mails the engine saved are known, so a docket made before the engine started gives empty lists. A row made in the last few minutes may not be found yet (Smartsheet's search is a little behind): ask again later. A `medium` match on a common subject can bring more than one enquiry.
 
-On the server: add `GTP_FEED_API_KEY=<long random key>` to `.env.production`. The feed listens on port `4185` of the server (`docker-compose.prod.yml`). To try it:
+On the server: add `GTP_FEED_API_KEY=<long random key>` to `.env.production`. The feed listens on port `4185` of the server (`docker-compose.yml`). To try it:
 
 ```
 curl -H "x-api-key: <key>" "http://localhost:4185/api/gtp/docket-emails?docket_no=ENQ-22389-25-26"
@@ -198,7 +206,7 @@ password_env = "MAILBOX_B_PASSWORD"
 sent_to      = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
 since        = "2026-12-15"     # start date, needed
 categories = [
-    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"] },
+    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"], not_from = ["superprocure"] },
     { name = "tender_clarification", words = ["Clarification", "Required document"] },
 ]
 
@@ -212,7 +220,9 @@ Without the `[laserpower]` block the Sent folder is not read. Without `categorie
 **The Inbox categories.** Every cycle the engine reads the headers of the mails that arrived since its last look, and saves the mails whose **subject** fits a category. The body is not looked at: words like "clarification" stand in too many signatures and newsletters.
 
 - A word fits as a whole word, and capitals do not matter: `RA` fits "RA Notification" and "Fwd: RA-2", not "Rate". `Auction` does not fit "Auctions"; add that word if it is wanted.
+- `not_from` (optional) leaves senders out: a mail whose sender address holds one of these texts never gets the category. `superprocure` keeps SuperProcure's "Auction Start Notification" mails (transport) out of `reverse_auction`. Such a mail is not saved.
 - A subject that fits two categories gets the first one of the list.
+- A mail of this mailbox is saved only with a category. The category is never empty and never `other`: a mail that fits no rule is not saved.
 - To change a category, change its words in `config.toml` and restart. The new words count for mails that arrive from then on. To read the Inbox again from the `since` date: `DELETE FROM folder_state WHERE mailbox = '<address>' AND folder = 'INBOX';` (a mail already saved is not saved twice).
 
 **Where the mails are.** In the same tables as the sales mails, `emails` and `attachments`, with `category` filled and `status = 'saved'`. They get no register row and no LLM call, and the GTP feed never gives them out.

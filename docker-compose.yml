@@ -1,37 +1,36 @@
-# Local run: Postgres plus the engine built from source.
-# shortcut: runs with the full Rust image and `cargo run`; write a slim Dockerfile when this goes to the server
+# The one compose file, in the shape of the other ET_Dashboard projects. GitHub Actions copies it to
+# D:/email-auto-engine/ on every deploy. Next to it (made once by hand, never in git): .env.production and config.toml.
+# The database is the one DATABASE_URL names in .env.production: the shared postgres on the infra network,
+# database email_engine. No database is started here.
+# On a developer PC the engine is built and run from source instead (README "Run"), with the same database.
 services:
-  db:
-    image: postgres:17
-    environment:
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: email_engine
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d email_engine"]
-      interval: 3s
-      retries: 20
+  email-auto-engine:
+    # build: .
+    image: ghcr.io/laser-power-infra/email-auto-engine:${APP_VERSION:-latest}
+    container_name: email-auto-engine
 
-  engine:
-    image: rust:1
-    working_dir: /app
-    command: cargo run --release
     env_file:
-      - path: .env
-        required: false
-    environment:
-      DATABASE_URL: postgres://postgres:postgres@db/email_engine
+      - .env.production
+
     volumes:
-      - .:/app
-      - target:/app/target
-      - cargo:/usr/local/cargo/registry
-    depends_on:
-      db:
-        condition: service_healthy
+      - ./config.toml:/app/config.toml:ro
+
+    # The GTP feed (README "GTP feed"). It answers only with the key, and only when GTP_FEED_API_KEY is set.
+    ports:
+      - "4185:8080"
+
     restart: unless-stopped
 
-volumes:
-  pgdata:
-  target:
-  cargo:
+    # The console log is the dry run's result (the rows that would be written), so keep enough of it.
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+    networks:
+      - infra
+
+networks:
+  infra:
+    external: true

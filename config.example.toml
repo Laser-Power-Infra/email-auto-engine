@@ -32,8 +32,9 @@ sent_to       = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
 since         = "2026-12-15"           # start date, needed: mails older than this are not read
 # Optional: INBOX mails whose subject holds one of the words (whole words, capitals do not matter) are saved under the
 # name. They are not sent to the API. A subject that fits two categories gets the first one.
+# not_from (optional): a mail whose sender address holds one of these texts never gets the category.
 categories = [
-    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"] },
+    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"], not_from = ["superprocure"] },
     { name = "tender_clarification", words = ["Clarification", "Required document"] },
 ]
 

@@ -31,7 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=builder /app/target/release/email_auto_engine /usr/local/bin/email_auto_engine
 
-# config.toml is mounted here by docker-compose.prod.yml; passwords and keys come from the environment.
+# config.toml is mounted here by docker-compose.yml; passwords and keys come from the environment.
 WORKDIR /app
 USER nobody
 

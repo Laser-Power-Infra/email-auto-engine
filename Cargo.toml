@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 base64 = "0.23.1"
 calamine = "0.40.0"
-dotenvy = "0.15.7"
 imap = "2.4.1"
 mail-parser = "1.0.4"
 native-tls = "0.2.18"

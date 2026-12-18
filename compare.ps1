@@ -1,13 +1,12 @@
 # Compares what the engine would enter (emails.entry_proposed) with what people entered in the two sheets.
 # Only reads. Writes compare.csv next to this file.
-#   .\compare.ps1 -Since 2026-12-02
-#   .\compare.ps1 -Since 2026-12-15 -DbContainer postgres -DbUser <user>     (on the server)
+#   .\compare.ps1 -Since 2026-12-15 -DbUser <user>     (on the server, where the database's container is)
 param(
     [datetime]$Since = (Get-Date).Date.AddDays(-10),
     [string]$EnquirySheet = '5621905471000452',
     [string]$ItemSheet = '5887687107235716',
-    # On the server: the name of the shared postgres container and its user. Empty = the local compose database.
-    [string]$DbContainer = '',
+    # The shared postgres container on the server, and its user.
+    [string]$DbContainer = 'postgres',
     [string]$DbUser = 'postgres'
 )
 $ErrorActionPreference = 'Stop'
@@ -85,8 +84,7 @@ foreach ($item in Read-Sheet $ItemSheet ([ordered]@{ docket = 'DOCKET NO.'; qty 
 }
 
 $sql = "select coalesce(json_agg(t), '[]') from (select id, sender, subject, to_char(sent_at at time zone 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI') as sent, status, category, entry_proposed as p from emails where sent_at >= '$day' and status <> 'saved' order by sent_at, id) t"
-$json = if ($DbContainer) { docker exec -i $DbContainer psql -U $DbUser -d email_engine -At -c $sql | Out-String }
-    else { docker compose exec -T db psql -U postgres -d email_engine -At -c $sql | Out-String }
+$json = docker exec -i $DbContainer psql -U $DbUser -d email_engine -At -c $sql | Out-String
 if ($LASTEXITCODE -ne 0) { throw 'could not read the database (is Docker running?)' }
 $mails = ConvertFrom-Json $json
 $mails = @($mails | ForEach-Object { $_ })
