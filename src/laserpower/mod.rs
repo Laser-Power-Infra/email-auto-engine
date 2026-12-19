@@ -62,7 +62,7 @@ fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) 
         println!("[{}] {} {FOLDER}: first check and no `since` date, so only mails that arrive from now on are read", fetch::now(), mb.address);
         return Ok(0);
     };
-    let since = mb.since.as_deref().and_then(crate::config::imap_date).map(|d| format!(" SINCE {d}")).unwrap_or_default();
+    let since = fetch::search_since(mb, fetch::unix_now());
     // "n:*" always returns the newest mail, even one older than n.
     let new: BTreeSet<u32> = session.uid_search(format!("UID {}:*{since}", last + 1))?.into_iter().filter(|uid| *uid > last).collect();
     // Only the headers of the new mails are read; a mail is downloaded in full when its subject fits.
@@ -117,15 +117,15 @@ fn sent_folder(session: &mut fetch::Session) -> Result<(String, u32, u32)> {
 /// The numbers of the Sent mails that went to a `sent_to` address: from the `since` date on, or else (real time)
 /// the ones above `after`, the newest mail number when the engine first looked.
 fn matching(session: &mut fetch::Session, mb: &Mailbox, after: u32) -> Result<BTreeSet<u32>> {
-    let range = match mb.since.as_deref().and_then(crate::config::imap_date) {
-        Some(since) => format!("SINCE {since}"),
-        None => format!("UID {}:*", after + 1),
-    };
+    // Real time: above the start mark, and only recent mails (an old mail put back into the folder is not new).
+    let range = if mb.since.is_some() { String::new() } else { format!("UID {}:*", after + 1) };
+    let since = fetch::search_since(mb, fetch::unix_now());
     let mut uids = BTreeSet::new();
     // shortcut: with `since` the whole folder is searched every cycle, fine for tens of thousands of mails
     for address in &mb.sent_to {
         for field in ["TO", "CC", "BCC"] {
-            uids.extend(session.uid_search(format!("{range} {field} \"{}\"", address.trim_start_matches('@')))?);
+            let query = format!("{range}{since} {field} \"{}\"", address.trim_start_matches('@'));
+            uids.extend(session.uid_search(query.trim_start())?);
         }
     }
     // "n:*" always returns the newest mail, even one older than n.

@@ -227,7 +227,7 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
     };
 
     // config::load already checked the date, so a bad one cannot reach here.
-    let since = mb.since.as_deref().and_then(crate::config::imap_date).map(|d| format!(" SINCE {d}")).unwrap_or_default();
+    let since = search_since(mb, unix_now());
     // "n:*" always returns the newest mail, even one older than n.
     let mut after_mark = |query: String| session.uid_search(query).map(|found| found.into_iter().filter(|uid| *uid > last).collect::<Vec<_>>());
     // Every mail that arrived, from any sender: the log names the ones that are not saved.
@@ -311,12 +311,42 @@ pub fn clock(unix: i64) -> String {
 
 /// The time of a log line.
 pub fn now() -> String {
-    clock(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64))
+    clock(unix_now())
+}
+
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Days back a real-time search still looks. An old mail put back into a folder gets a new number there but keeps its
+/// old arrival date, so it is not taken for a new one. A reply is a new mail with today's date and passes; a mail
+/// already in the database is not saved twice.
+// shortcut: a mail that waits longer (the engine down for more than two days) is missed; set `since` for one run then
+const REAL_TIME_DAYS: i64 = 2;
+
+/// The date part of a folder search (" SINCE 17-Dec-2026"): the `since` date when one is set, else `REAL_TIME_DAYS` back.
+pub fn search_since(mb: &Mailbox, unix: i64) -> String {
+    let date = mb.since.clone().unwrap_or_else(|| {
+        let t = mail_parser::DateTime::from_timestamp(unix + 19_800 - REAL_TIME_DAYS * 86_400);
+        format!("{:04}-{:02}-{:02}", t.year, t.month, t.day)
+    });
+    crate::config::imap_date(&date).map(|d| format!(" SINCE {d}")).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn real_time_searches_only_recent_mails() {
+        let mut mb: Mailbox = toml::from_str("address = \"a@b.in\"\nhost = \"h\"\npassword_env = \"P\"\nsenders = [\"x@y.in\"]").unwrap();
+        // 19 Dec 2026, 10:00 at the office: two days back is 17 Dec.
+        let at = 1_797_654_600;
+        assert_eq!(clock(at), "12-19 10:00");
+        assert_eq!(search_since(&mb, at), " SINCE 17-Dec-2026");
+        mb.since = Some("2026-12-02".into());
+        assert_eq!(search_since(&mb, at), " SINCE 2-Dec-2026");
+    }
 
     #[test]
     fn where_a_scan_starts() {
