@@ -202,7 +202,7 @@ pub fn special_folder(session: &mut Session, kind: &str) -> Result<String> {
 
 /// After which mail number a scan reads, given the mark saved for the folder. None = read nothing this time and
 /// begin with the mails that arrive from now on.
-fn resume_after(saved: Option<u32>, has_since: bool) -> Option<u32> {
+pub fn resume_after(saved: Option<u32>, has_since: bool) -> Option<u32> {
     match saved {
         Some(last) => Some(last),
         // First look at this folder: a `since` date asks for the mails from that date on.
@@ -248,9 +248,14 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
             // The server search matches loosely, so check the real From address here.
             Some(mut mail) if sender_allowed(&mail.sender, &mb.senders) => {
                 mail.thread_id = thread_ids.get(uid).cloned().or(mail.thread_id);
-                let fresh = db::save(db, &mb.address, folder, &mail, raw, None)?;
-                saved += usize::from(fresh);
-                lines.push(log_line(at, if fresh { "saved" } else { "not saved, it is already in the database" }, &mail));
+                match db::save(db, &mb.address, folder, &mail, raw, None)? {
+                    Some(new) => {
+                        saved += 1;
+                        lines.push(log_line(at, &format!("saved as mail {}", new.id), &mail));
+                        lines.extend(new.files.iter().map(|file| format!("        {file}")));
+                    }
+                    None => lines.push(log_line(at, "not saved, it is already in the database", &mail)),
+                }
             }
             Some(mail) => lines.push(log_line(at, NOT_LISTED, &mail)),
             None => eprintln!("{} {folder} mail {uid}: could not be read, skipped", mb.address),

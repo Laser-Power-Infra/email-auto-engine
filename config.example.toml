@@ -29,12 +29,25 @@ flow          = "laserpower"
 host          = "imap.gmail.com"
 password_env  = "MAILBOX_B_PASSWORD"
 sent_to       = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
-since         = "2026-12-15"           # start date, needed: mails older than this are not read
+# since       = "2026-12-15"           # optional: also read the past, from this date on. Without it (real time) only
+                                       # mails that arrive, or are sent, after the engine's first start are read.
 # Optional: INBOX mails whose subject holds one of the words (whole words, capitals do not matter) are saved under the
 # name. They are not sent to the API. A subject that fits two categories gets the first one.
 # not_from (optional): a mail whose sender address holds one of these texts never gets the category.
+# whatsapp (optional): every newly saved mail of the category is told once on WhatsApp, from that sender ("puja" or
+# "reminder_engine") to that group id or phone number. Needs the [whatsapp] block below. Keep a category on one line.
 categories = [
-    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"], not_from = ["superprocure"] },
+    { name = "reverse_auction", words = ["RA", "Reverse Auction", "Auction"], not_from = ["superprocure"], whatsapp = { sender = "puja", to = "120363000000000000@g.us" } },
+]
+
+# Another Laser Power mailbox, with its own list: only INBOX mails of its categories are saved. It has no `sent_to`
+# list, so its Sent folder is not read. Each mailbox uses only its own list.
+[[mailbox]]
+address       = "sales@laserpowerinfra.com"
+flow          = "laserpower"
+host          = "imap.gmail.com"
+password_env  = "MAILBOX_C_PASSWORD"
+categories = [
     { name = "tender_clarification", words = ["Clarification", "Required document"] },
 ]
 
@@ -43,6 +56,11 @@ categories = [
 # [laserpower]
 # post_url       = "https://your-server/api/laserpower/sent-mail"
 # api_key_env    = "LASERPOWER_POST_KEY"  # name of the line in .env that holds the key, sent as the x-api-key header
+
+# The messaging queue of the notification service. The engine only puts the WhatsApp messages of the categories on
+# it (exchange "notifications"); the notification service sends them. See README "Laser Power".
+[whatsapp]
+queue_url_env = "AMQP_URL"             # name of the line in .env that holds the queue's address (amqps://user:password@host/vhost)
 
 # The sales register. With this block, rules work out the register row each enquiry would become (party from the
 # register's own history, customer, date and subject from the forwarded message) and save it with the mail.
@@ -54,6 +72,16 @@ enquiry_sheet = 1234567890123456       # sheet id: in Smartsheet, File > Propert
 types = { purchase_enquiry = "Purchase", tender_enquiry = "Tender", laser_tender = "Laser Tender" }
 # Optional: "Create the docket" tender mails from this address get their row without an item list.
 # gem_sender = "tenders@yourcompany.com"
+# Writing, switched off here (dry run: the rows are only shown in the log and kept in the database). With both lines
+# every new WRITE row goes into the register and its clear items into the item list, with the mail's PDF print and its
+# files on the register row. HOLD rows are left for a person. See README "Write to Smartsheet".
+# item_sheet = 1234567890123457        # the item list sheet id: in Smartsheet, File > Properties
+# write      = true
+
+# Optional: every file of a new mail goes to a Google Drive folder and the database keeps only its link.
+# Make the folder once with `--drive-setup` (it prints the id). Login: GOOGLE_* in .env. README "Files on Google Drive".
+# [drive]
+# folder = "1AbCdEfGhIjKlMnOpQrStUvWxYz012345"
 
 # Optional LLM step, switched off here. Rules cannot fill every field (an item list in free text or in a PDF, the
 # party of a new customer, a contact without a signature). With this block an LLM is asked for those fields only:

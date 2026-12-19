@@ -1,0 +1,342 @@
+//! The write step (`[smartsheet] write = true`): a WRITE row goes into the two Smartsheet sheets the way the entry form
+//! puts it there. The register row first (Smartsheet numbers it: the Docket No), then the item rows under that number,
+//! then the mail's PDF print and its files on the register row. Tender/ Purchase and the UIC box stay empty, as the
+//! form leaves them. Each stage is noted in the database, so a stage that went through is never done twice.
+
+use crate::config::Smartsheet;
+use crate::db::{self, ToWrite};
+use crate::gmail::sheet::{self, squash};
+use serde_json::{Value, json};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const API: &str = "https://api.smartsheet.com/2.0";
+/// Most mails written in one cycle; each takes a few requests and its files.
+const PER_CYCLE: i64 = 10;
+
+/// Why a stage did not go through.
+#[derive(Debug, PartialEq)]
+enum Fail {
+    /// Smartsheet will not take this (a value or file it refuses): the mail is left for a person.
+    Refused(String),
+    /// The token, the network or Smartsheet itself: every mail waits for the next cycle.
+    Wait(String),
+}
+
+impl From<Box<dyn std::error::Error>> for Fail {
+    fn from(e: Box<dyn std::error::Error>) -> Fail {
+        Fail::Wait(e.to_string())
+    }
+}
+
+/// What a Smartsheet answer means.
+fn answer(status: u16, body: &str) -> std::result::Result<Value, Fail> {
+    let said: String = body.chars().take(300).collect();
+    match status {
+        200..=299 => serde_json::from_str(body).map_err(|e| Fail::Wait(format!("Smartsheet: unreadable answer: {e}"))),
+        400 | 413 | 415 => Err(Fail::Refused(format!("Smartsheet refused it ({status}): {said}"))),
+        _ => Err(Fail::Wait(format!("Smartsheet answered {status}: {said}"))),
+    }
+}
+
+/// POST to the API: JSON, or a file with its name.
+fn post(agent: &ureq::Agent, token: &str, path: &str, content_type: &str, file_name: Option<&str>, body: &[u8]) -> std::result::Result<Value, Fail> {
+    let mut request = agent.post(format!("{API}/{path}")).header("Authorization", format!("Bearer {token}")).header("Content-Type", content_type);
+    if let Some(name) = file_name {
+        request = request.header("Content-Disposition", format!("attachment; filename=\"{name}\""));
+    }
+    let mut response = request.send(body).map_err(|e| Fail::Wait(format!("Smartsheet could not be reached: {e}")))?;
+    let status = response.status().as_u16();
+    answer(status, &response.body_mut().read_to_string().unwrap_or_default())
+}
+
+/// A file name as a header can carry it: dashes and quotes made plain, any other character outside ASCII as "_".
+// shortcut: Smartsheet then shows "Pang - Leh" for "Pang – Leh"; send an encoded name if people ever need the exact one
+fn header_name(name: &str) -> String {
+    let plain = |c: char| match c {
+        '–' | '—' => '-',
+        '‘' | '’' => '\'',
+        '"' | '\\' | '“' | '”' => '\'',
+        c if c.is_ascii() && !c.is_ascii_control() => c,
+        _ => '_',
+    };
+    name.chars().map(plain).collect()
+}
+
+/// A sheet's columns as (title with single spaces, id).
+fn columns(agent: &ureq::Agent, token: &str, sheet_id: u64) -> std::result::Result<Vec<(String, u64)>, Fail> {
+    let got = sheet::get(agent, token, &format!("sheets/{sheet_id}/columns?includeAll=true")).map_err(Fail::Wait)?;
+    Ok(got["data"].as_array().into_iter().flatten().map(|c| (squash(c["title"].as_str().unwrap_or("")), c["id"].as_u64().unwrap_or(0))).collect())
+}
+
+/// The id of the column whose title starts with `title` (titles also carry a person's name).
+fn column(columns: &[(String, u64)], title: &str) -> std::result::Result<u64, Fail> {
+    let found = columns.iter().find(|(name, _)| name.starts_with(title)).map(|(_, id)| *id);
+    found.ok_or_else(|| Fail::Wait(format!("Smartsheet: the sheet has no column starting with {title:?}")))
+}
+
+/// The register row's cells, the fields the entry form fills. An empty field is left out.
+fn register_cells(enquiry: &Value, columns: &[(String, u64)]) -> std::result::Result<Vec<Value>, Fail> {
+    let fields = [
+        ("Enquiry Date(MM-DD-YY)", "enquiry_date"),
+        ("Party Name", "party"),
+        ("Enquiry from Email id", "email"),
+        ("Email Subject Line", "subject"),
+        ("Reference No", "reference_no"),
+        ("Enquiry From Contact Person", "contact_person"),
+        ("Enquiry From Contact No.", "contact_no"),
+    ];
+    let mut cells = Vec::new();
+    for (title, key) in fields {
+        if let Some(value) = enquiry[key].as_str().map(squash).filter(|value| !value.is_empty()) {
+            cells.push(json!({"columnId": column(columns, title)?, "value": value}));
+        }
+    }
+    Ok(cells)
+}
+
+/// The item rows under the docket: only the items with a clear quantity and unit; an unclear one is left out.
+fn item_rows(items: &Value, docket: &str, columns: &[(String, u64)]) -> std::result::Result<Vec<Value>, Fail> {
+    let ids = [column(columns, "DOCKET NO.")?, column(columns, "PARTY ITEM NAME")?, column(columns, "QTY")?, column(columns, "Unit")?];
+    let clear = items.as_array().into_iter().flatten().filter(|item| item["qty"].is_string() && item["unit"].is_string());
+    let row = |item: &Value| {
+        let values = [docket.to_string(), squash(item["name"].as_str().unwrap_or("")), item["qty"].as_str().unwrap_or("").into(), item["unit"].as_str().unwrap_or("").into()];
+        json!({"toBottom": true, "cells": ids.iter().zip(values).map(|(id, value)| json!({"columnId": id, "value": value})).collect::<Vec<_>>()})
+    };
+    Ok(clear.map(row).collect())
+}
+
+/// The Docket No of a register row already in the sheet with this Reference No (someone entered the mail by hand).
+// shortcut: Smartsheet's search is a few minutes behind, so a row entered by hand just now is not seen
+fn entered_before(agent: &ureq::Agent, token: &str, sheet_id: u64, reference: &str) -> std::result::Result<Option<String>, Fail> {
+    let query: String = reference.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let found = sheet::get(agent, token, &format!("search/sheets/{sheet_id}?query=%22{query}%22")).map_err(Fail::Wait)?;
+    let ids: Vec<String> = found["results"].as_array().into_iter().flatten().filter(|hit| hit["objectType"] == "row").filter_map(|hit| hit["objectId"].as_u64()).map(|id| id.to_string()).take(50).collect();
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let got = sheet::get(agent, token, &format!("sheets/{sheet_id}?rowIds={}", ids.join(","))).map_err(Fail::Wait)?;
+    let columns: Vec<(String, u64)> = got["columns"].as_array().into_iter().flatten().map(|c| (squash(c["title"].as_str().unwrap_or("")), c["id"].as_u64().unwrap_or(0))).collect();
+    let (reference_id, docket_id) = (column(&columns, "Reference No")?, column(&columns, "Docket No")?);
+    for row in got["rows"].as_array().into_iter().flatten() {
+        let cell = |id: u64| row["cells"].as_array().into_iter().flatten().find(|c| c["columnId"].as_u64() == Some(id)).and_then(|c| c["displayValue"].as_str().or(c["value"].as_str())).map(squash);
+        if cell(reference_id).is_some_and(|value| value.eq_ignore_ascii_case(reference)) {
+            return Ok(Some(cell(docket_id).unwrap_or_default()));
+        }
+    }
+    Ok(None)
+}
+
+/// Rows read from the end of the register to find where the new row goes.
+const TAIL: u64 = 100;
+
+/// The id of the last row with a Docket No, from the last page of the register. The new row goes right under it, as the
+/// form puts it: Smartsheet then copies that row's formulas (Account Holder, Duplicate no ...) into the new row. Empty
+/// rows at the end of the sheet have no formulas, so a row put below them gets none.
+// shortcut: if the last page held only empty rows the row goes to the bottom; read one page more if that ever happens
+fn last_filled(tail: &Value, docket_column: u64) -> Option<i64> {
+    let filled = |row: &&Value| row["cells"].as_array().into_iter().flatten().any(|c| c["columnId"].as_u64() == Some(docket_column) && !c["value"].is_null());
+    tail["rows"].as_array().into_iter().flatten().rev().find(filled).and_then(|row| row["id"].as_i64())
+}
+
+/// The Docket No Smartsheet gave the row.
+fn docket_of(agent: &ureq::Agent, token: &str, sheet_id: u64, row_id: i64, docket_column: u64) -> std::result::Result<String, Fail> {
+    let row = sheet::get(agent, token, &format!("sheets/{sheet_id}/rows/{row_id}")).map_err(Fail::Wait)?;
+    let cell = row["cells"].as_array().into_iter().flatten().find(|c| c["columnId"].as_u64() == Some(docket_column));
+    let number = cell.and_then(|c| c["displayValue"].as_str().or(c["value"].as_str())).map(squash).filter(|n| !n.is_empty());
+    number.ok_or_else(|| Fail::Wait(format!("register row {row_id} has no Docket No yet")))
+}
+
+struct Sheets<'a> {
+    agent: ureq::Agent,
+    token: String,
+    cfg: &'a Smartsheet,
+    items_sheet: u64,
+    register: Vec<(String, u64)>,
+    items: Vec<(String, u64)>,
+}
+
+/// Takes one mail through the stages it still has. Returns its Docket No and a note on files that did not go.
+fn one(s: &Sheets, mail: &ToWrite, db: &mut postgres::Client) -> std::result::Result<(String, Option<String>), Fail> {
+    let row: Value = serde_json::from_str(&mail.row).map_err(|e| Fail::Refused(format!("the proposed row cannot be read: {e}")))?;
+    let (agent, token, register_sheet) = (&s.agent, s.token.as_str(), s.cfg.enquiry_sheet);
+    let mut state = mail.state.clone();
+    let mut row_id = mail.sheet_row_id;
+
+    if state == "waiting" {
+        let reference = row["enquiry"]["reference_no"].as_str().map(squash).unwrap_or_default();
+        if let Some(docket) = entered_before(agent, token, register_sheet, &reference)? {
+            return Err(Fail::Refused(format!("Reference No {reference} is already in the register ({docket})")));
+        }
+        let docket_column = column(&s.register, "Docket No")?;
+        let count = sheet::get(agent, token, &format!("sheets/{register_sheet}?pageSize=1&columnIds={docket_column}")).map_err(Fail::Wait)?["totalRowCount"].as_u64().unwrap_or(0);
+        let tail = sheet::get(agent, token, &format!("sheets/{register_sheet}?pageSize={TAIL}&page={}&columnIds={docket_column}", count.div_ceil(TAIL).max(1))).map_err(Fail::Wait)?;
+        let mut new_row = json!({"cells": register_cells(&row["enquiry"], &s.register)?});
+        match last_filled(&tail, docket_column) {
+            Some(above) => new_row["siblingId"] = above.into(),
+            None => new_row["toBottom"] = true.into(),
+        }
+        let body = json!([new_row]);
+        let added = post(agent, token, &format!("sheets/{register_sheet}/rows"), "application/json", None, body.to_string().as_bytes())?;
+        let id = added["result"][0]["id"].as_i64().ok_or_else(|| Fail::Wait("Smartsheet gave no id for the new register row".into()))?;
+        db::write_progress(db, mail.id, "row", None, Some(id), None)?;
+        println!("[mail {}] Smartsheet: register row added", mail.id);
+        (state, row_id) = ("row".into(), Some(id));
+    }
+    let row_id = row_id.ok_or_else(|| Fail::Refused("the register row's id was not noted".into()))?;
+    let docket = match &mail.docket_no {
+        Some(docket) => docket.clone(),
+        None => docket_of(agent, token, register_sheet, row_id, column(&s.register, "Docket No")?)?,
+    };
+
+    if state == "row" {
+        let rows = item_rows(&row["items"], &docket, &s.items)?;
+        let count = rows.len();
+        if !rows.is_empty() {
+            post(agent, token, &format!("sheets/{}/rows", s.items_sheet), "application/json", None, Value::from(rows).to_string().as_bytes())?;
+        }
+        // shortcut: if this note cannot be saved, the item rows go in a second time next cycle; rare, a person deletes the copies
+        db::write_progress(db, mail.id, "items", Some(&docket), None, None)?;
+        println!("[mail {}] Smartsheet: {docket}, {count} item row(s) added", mail.id);
+    }
+
+    // The files: the print first, then the mail's own files, as people attach them with the form.
+    let parsed = crate::fetch::parse(&mail.raw).ok_or_else(|| Fail::Refused("the saved mail cannot be read".into()))?;
+    let mailbox: String = db.query_one("SELECT mailbox FROM emails WHERE id = $1", &[&mail.id]).map_err(|e| Fail::Wait(e.to_string()))?.get(0);
+    let print = (sheet::print_name(parsed.subject.as_deref().unwrap_or("")), "application/pdf".to_string(), crate::gmail::print::pdf(&mailbox, &parsed));
+    let own = parsed.attachments.iter().filter(|file| crate::gmail::analyse::carried(file)).map(|file| {
+        let name = file.filename.clone().unwrap_or_else(|| "attachment".into());
+        (name, file.content_type.clone().unwrap_or_else(|| "application/octet-stream".into()), file.data.clone())
+    });
+    // After a cut-off cycle, the files already on the row are not attached again.
+    let path = format!("sheets/{register_sheet}/rows/{row_id}/attachments");
+    let there = sheet::get(agent, token, &path).map_err(Fail::Wait)?;
+    let there: Vec<&str> = there["data"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
+    let mut not_attached = Vec::new();
+    for (name, content_type, data) in std::iter::once(print).chain(own) {
+        let name = header_name(&name);
+        if there.contains(&name.as_str()) {
+            continue;
+        }
+        match post(agent, token, &path, &content_type, Some(&name), &data) {
+            Ok(_) => println!("[mail {}] Smartsheet: attached {name}", mail.id),
+            Err(Fail::Refused(why)) => not_attached.push(format!("{name} not attached: {why}")),
+            Err(wait) => return Err(wait),
+        }
+    }
+    let note = (!not_attached.is_empty()).then(|| not_attached.join("; "));
+    db::write_progress(db, mail.id, "written", Some(&docket), None, note.as_deref())?;
+    Ok((docket, note))
+}
+
+/// Writes the mails in line and returns how many were finished. Does nothing unless `[smartsheet] write = true`.
+pub fn run(cfg: &Smartsheet, db: &mut postgres::Client) -> Result<usize> {
+    let Some(items_sheet) = cfg.item_sheet.filter(|_| cfg.write) else {
+        return Ok(0);
+    };
+    let waiting = db::to_write(db, PER_CYCLE)?;
+    if waiting.is_empty() {
+        return Ok(0);
+    }
+    let agent = crate::gmail::analyse::http_agent();
+    let token = crate::gmail::analyse::secret(&cfg.token_env)?;
+    let wait = |fail: Fail| match fail {
+        Fail::Wait(why) | Fail::Refused(why) => why,
+    };
+    let register = columns(&agent, &token, cfg.enquiry_sheet).map_err(wait)?;
+    let items = columns(&agent, &token, items_sheet).map_err(wait)?;
+    let sheets = Sheets { agent, token, cfg, items_sheet, register, items };
+    let mut written = 0;
+    for mail in waiting {
+        let subject = serde_json::from_str::<Value>(&mail.row).ok().and_then(|row| row["enquiry"]["subject"].as_str().map(String::from)).unwrap_or_default();
+        match one(&sheets, &mail, db) {
+            Ok((docket, note)) => {
+                println!("[mail {}] written to Smartsheet as {docket} | {subject}", mail.id);
+                if let Some(note) = note {
+                    println!("[mail {}] NOTE: {note}", mail.id);
+                }
+                written += 1;
+            }
+            Err(Fail::Refused(why)) => {
+                db::write_progress(db, mail.id, "refused", None, None, Some(&why))?;
+                println!("[mail {}] not written, left for a person: {why} | {subject}", mail.id);
+            }
+            Err(Fail::Wait(why)) => return Err(format!("{written} mail(s) written to Smartsheet, the rest wait: {why}").into()),
+        }
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cols(titles: &[&str]) -> Vec<(String, u64)> {
+        titles.iter().enumerate().map(|(i, t)| (squash(t), i as u64 + 1)).collect()
+    }
+
+    #[test]
+    fn cells_as_the_entry_form_fills_them() {
+        // Real titles carry double spaces and a person's name.
+        let register = cols(&[
+            "Docket No  (Debosmita Nath)", "Enquiry Date(MM-DD-YY)  (Debosmita Nath)", "Party Name  (Debosmita Nath)", "Enquiry from Email id  (Debosmita Nath)",
+            "Email Subject Line  (Debosmita Nath)", "Reference No  (Debosmita Nath)", "Enquiry From Contact Person", "Enquiry From Contact No.",
+            "Tender/ Purchase/Bugetary/ Laser Tender (Marketing",
+        ]);
+        let enquiry = json!({"enquiry_date": "2026-12-18", "party": "ASSOCIATED POWER  STRUCTURES PVT. LTD.", "email": "buyer@aps.in", "subject": "Fwd: Inquiry",
+                             "reference_no": "ASS181220260805", "contact_person": "NA", "contact_no": null, "type": "Tender"});
+        let cells = register_cells(&enquiry, &register).unwrap();
+        let by_column: Vec<(u64, &str)> = cells.iter().map(|c| (c["columnId"].as_u64().unwrap(), c["value"].as_str().unwrap())).collect();
+        // No Docket No (Smartsheet numbers it), no contact number (empty), no type (marketing fills it, as with the form).
+        assert_eq!(by_column, [(2, "2026-12-18"), (3, "ASSOCIATED POWER STRUCTURES PVT. LTD."), (4, "buyer@aps.in"), (5, "Fwd: Inquiry"), (6, "ASS181220260805"), (7, "NA")]);
+        assert!(matches!(register_cells(&enquiry, &cols(&["Party Name"])), Err(Fail::Wait(why)) if why.contains("Enquiry Date")));
+    }
+
+    #[test]
+    fn only_clear_items_go_under_the_docket() {
+        let items = cols(&["Primary Column", "DOCKET NO.", "PARTY ITEM NAME", "Utility", "QTY", "Unit"]);
+        let proposed = json!([
+            {"name": "3C x 300  sqmm\nXLPE", "qty": "2.500", "unit": "KMS"},
+            {"name": "Wire 1.5 sqmm, 100 mtr Roll", "qty": "10.000", "unit": null},
+            {"name": "Joint kit", "qty": null, "unit": null},
+        ]);
+        let rows = item_rows(&proposed, "ENQ-22547-25-26", &items).unwrap();
+        assert_eq!(rows, [json!({"toBottom": true, "cells": [
+            {"columnId": 2, "value": "ENQ-22547-25-26"}, {"columnId": 3, "value": "3C x 300 sqmm XLPE"}, {"columnId": 5, "value": "2.500"}, {"columnId": 6, "value": "KMS"}]})]);
+        assert!(item_rows(&json!([]), "ENQ-1", &items).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_new_row_goes_under_the_last_filled_one() {
+        // The real register ends with empty rows; the last form row is above them.
+        let tail = json!({"rows": [
+            {"id": 11, "cells": [{"columnId": 7, "value": "ENQ-22545-25-26"}]},
+            {"id": 12, "cells": [{"columnId": 7, "value": "ENQ-22546-25-26"}]},
+            {"id": 13, "cells": [{"columnId": 7}]},
+            {"id": 14, "cells": []},
+        ]});
+        assert_eq!(last_filled(&tail, 7), Some(12));
+        assert_eq!(last_filled(&json!({"rows": [{"id": 13, "cells": [{"columnId": 7}]}]}), 7), None);
+        assert_eq!(last_filled(&json!({}), 7), None);
+    }
+
+    #[test]
+    fn what_smartsheet_answers_mean() {
+        assert_eq!(answer(200, "{\"result\":[{\"id\":5}]}").unwrap()["result"][0]["id"], 5);
+        // This row or file is the problem: noted, left for a person.
+        for status in [400, 413, 415] {
+            assert!(matches!(answer(status, "bad value"), Err(Fail::Refused(why)) if why.contains("bad value")));
+        }
+        // The token, the limits or Smartsheet itself: everything waits.
+        for status in [401, 403, 404, 429, 500, 503] {
+            assert!(matches!(answer(status, ""), Err(Fail::Wait(_))), "{status}");
+        }
+        assert!(matches!(answer(500, &"x".repeat(5000)), Err(Fail::Wait(why)) if why.len() < 400));
+    }
+
+    #[test]
+    fn file_names_a_header_can_carry() {
+        assert_eq!(header_name("Gmail - Fwd_ Budgetary offer for Pang – Leh (Phyang).pdf"), "Gmail - Fwd_ Budgetary offer for Pang - Leh (Phyang).pdf");
+        assert_eq!(header_name("“Spec” \\ ₹.pdf"), "'Spec' ' _.pdf");
+    }
+}

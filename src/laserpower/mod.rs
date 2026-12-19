@@ -1,11 +1,16 @@
-//! The work on a Laser Power mailbox (flow "laserpower" in config.toml), two steps:
+//! The work on a Laser Power mailbox (flow "laserpower" in config.toml). Each mailbox has its own lists in
+//! config.toml and gets only the steps it has a list for:
 //! - Inbox: a mail whose subject fits one of the mailbox's `categories` is saved under that category.
+//! - WhatsApp: a newly saved Inbox mail of a category with a `whatsapp` part is told once, by a message put on the
+//!   notification service's queue (whatsapp.rs).
 //! - Sent: every mail that went to one of the `sent_to` addresses is saved as "send_armouring" and given to a
 //!   POST API, with its files. A note per mail says how the sending went (table `relayed`).
 //!
 //! The saved mails never go to the sales register step (src/gmail) and never leave through the GTP feed.
 
-use crate::config::{Category, Laserpower, Mailbox};
+mod whatsapp;
+
+use crate::config::{Category, Laserpower, Mailbox, Whatsapp};
 use crate::db::{self, SentFolder};
 use crate::fetch::{self, Parsed};
 use base64::Engine;
@@ -49,11 +54,17 @@ fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) 
     // EXAMINE opens the folder read-only and BODY.PEEK does not mark mails as read.
     let info = session.examine(FOLDER)?;
     let validity = info.uid_validity.ok_or("mail server did not report UIDVALIDITY")?;
-    // Never looked at, or renumbered by the server: from the start date on. A mail saved before is not saved twice.
-    let last = db::last_uid(db, &mb.address, FOLDER, validity)?.unwrap_or(0);
-    let since = mb.since.as_deref().and_then(crate::config::imap_date).ok_or("since date is missing")?;
+    // Never looked at, or renumbered by the server: from the `since` date on, or without one (real time) only the mails
+    // that arrive from now on. A mail saved before is not saved twice.
+    let Some(last) = fetch::resume_after(db::last_uid(db, &mb.address, FOLDER, validity)?, mb.since.is_some()) else {
+        let newest = info.uid_next.ok_or("mail server did not report UIDNEXT")?.saturating_sub(1);
+        db::set_last_uid(db, &mb.address, FOLDER, validity, newest)?;
+        println!("[{}] {} {FOLDER}: first check and no `since` date, so only mails that arrive from now on are read", fetch::now(), mb.address);
+        return Ok(0);
+    };
+    let since = mb.since.as_deref().and_then(crate::config::imap_date).map(|d| format!(" SINCE {d}")).unwrap_or_default();
     // "n:*" always returns the newest mail, even one older than n.
-    let new: BTreeSet<u32> = session.uid_search(format!("UID {}:* SINCE {since}", last + 1))?.into_iter().filter(|uid| *uid > last).collect();
+    let new: BTreeSet<u32> = session.uid_search(format!("UID {}:*{since}", last + 1))?.into_iter().filter(|uid| *uid > last).collect();
     // Only the headers of the new mails are read; a mail is downloaded in full when its subject fits.
     let mut picked = Vec::new();
     for piece in new.iter().map(u32::to_string).collect::<Vec<_>>().chunks(200) {
@@ -79,10 +90,13 @@ fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) 
             continue;
         };
         mail.thread_id = threads.get(&uid).cloned().or(mail.thread_id);
-        let fresh = db::save(db, &mb.address, FOLDER, &mail, raw, Some(name))?;
-        saved += usize::from(fresh);
-        let what = if fresh { "saved" } else { "not saved, it is already in the database" };
+        let new = db::save(db, &mb.address, FOLDER, &mail, raw, Some(name))?;
+        let what = new.as_ref().map_or("not saved, it is already in the database".to_string(), |new| format!("saved as mail {}", new.id));
         println!("    {}  {what}, {name}: {} | {}", when(&mail), mail.sender, mail.subject.as_deref().unwrap_or("(no subject)"));
+        if let Some(new) = new {
+            saved += 1;
+            new.files.iter().for_each(|file| println!("        {file}"));
+        }
     }
     // Moved only after every mail above was saved, so a failed run is tried again.
     // uid_next was read before the search, so a mail arriving meanwhile is seen next time.
@@ -91,36 +105,50 @@ fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) 
     Ok(saved)
 }
 
-/// The Sent folder, its numbering, and the numbers of its mails that went to a `sent_to` address since the start date.
-fn matching(session: &mut fetch::Session, mb: &Mailbox) -> Result<(String, u32, BTreeSet<u32>)> {
+/// The Sent folder, its numbering, and its newest mail number.
+fn sent_folder(session: &mut fetch::Session) -> Result<(String, u32, u32)> {
     let folder = fetch::special_folder(session, "Sent")?;
     // EXAMINE opens the folder read-only.
-    let validity = session.examine(&folder)?.uid_validity.ok_or("mail server did not report UIDVALIDITY")?;
-    // config::load already checked that a Laser Power mailbox has a good date.
-    let since = mb.since.as_deref().and_then(crate::config::imap_date).ok_or("since date is missing")?;
+    let info = session.examine(&folder)?;
+    let validity = info.uid_validity.ok_or("mail server did not report UIDVALIDITY")?;
+    Ok((folder, validity, info.uid_next.ok_or("mail server did not report UIDNEXT")?.saturating_sub(1)))
+}
+
+/// The numbers of the Sent mails that went to a `sent_to` address: from the `since` date on, or else (real time)
+/// the ones above `after`, the newest mail number when the engine first looked.
+fn matching(session: &mut fetch::Session, mb: &Mailbox, after: u32) -> Result<BTreeSet<u32>> {
+    let range = match mb.since.as_deref().and_then(crate::config::imap_date) {
+        Some(since) => format!("SINCE {since}"),
+        None => format!("UID {}:*", after + 1),
+    };
     let mut uids = BTreeSet::new();
-    // shortcut: the whole folder is searched every cycle, fine for tens of thousands of mails;
-    // search only above the last number seen if a cycle ever gets slow
+    // shortcut: with `since` the whole folder is searched every cycle, fine for tens of thousands of mails
     for address in &mb.sent_to {
         for field in ["TO", "CC", "BCC"] {
-            uids.extend(session.uid_search(format!("{field} \"{}\" SINCE {since}", address.trim_start_matches('@')))?);
+            uids.extend(session.uid_search(format!("{range} {field} \"{}\"", address.trim_start_matches('@')))?);
         }
     }
-    Ok((folder, validity, uids))
+    // "n:*" always returns the newest mail, even one older than n.
+    uids.retain(|uid| mb.since.is_some() || *uid > after);
+    Ok(uids)
 }
 
 /// Logs in and reports what the step would work on, without reading or sending any mail.
 pub fn check(mb: &Mailbox) -> Result<String> {
     let mut session = fetch::connect(mb)?;
-    let (folder, _, uids) = matching(&mut session, mb)?;
+    // A mailbox without a `sent_to` list only saves its Inbox categories.
+    let sent = if mb.sent_to.is_empty() {
+        "not read (no `sent_to` list)".to_string()
+    } else {
+        let (folder, _, newest) = sent_folder(&mut session)?;
+        match mb.since.as_deref() {
+            Some(since) => format!("{folder}, {} mail(s) to the `sent_to` addresses since {since}", matching(&mut session, mb, newest)?.len()),
+            None => format!("{folder}, real time: the mails sent from the engine's first start on"),
+        }
+    };
     session.logout().ok();
     let names: Vec<&str> = mb.categories.iter().map(|c| c.name.as_str()).collect();
-    Ok(format!(
-        "login OK, Sent folder: {folder}, {} mail(s) to the `sent_to` addresses since {}, Inbox categories: {}",
-        uids.len(),
-        mb.since.as_deref().unwrap_or(""),
-        if names.is_empty() { "none".to_string() } else { names.join(", ") }
-    ))
+    Ok(format!("login OK, Sent folder: {sent}, Inbox categories: {}", if names.is_empty() { "none".to_string() } else { names.join(", ") }))
 }
 
 /// The mails to send now: the ones not done yet, newest first, a cycle's worth.
@@ -189,27 +217,73 @@ fn post(agent: &ureq::Agent, cfg: &Laserpower, key: &str, body: &Value) -> Outco
     }
 }
 
-/// One cycle on a Laser Power mailbox: the Inbox step when the mailbox has categories, the Sent step when config.toml
-/// has the `[laserpower]` block. Returns how many mails were saved from the Inbox or sent. Reads the mailbox read-only.
-pub fn run(api: Option<&Laserpower>, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
+/// One cycle on a Laser Power mailbox: the Inbox step when the mailbox has categories, the Sent step when it has a
+/// `sent_to` list and config.toml has the `[laserpower]` block. Each mailbox uses only its own lists.
+/// Returns how many mails were saved from the Inbox or sent. Reads the mailbox read-only.
+pub fn run(api: Option<&Laserpower>, queue: Option<&Whatsapp>, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
+    let api = api.filter(|_| !mb.sent_to.is_empty());
     if api.is_none() && mb.categories.is_empty() {
         return Ok(0);
     }
     let mut session = fetch::connect(mb)?;
     let saved = if mb.categories.is_empty() { Ok(0) } else { inbox(&mut session, mb, db) };
+    // After the Inbox step, so a mail saved in this cycle is told in this cycle. Not counted in the result.
+    let told = queue.map_or(Ok(0), |queue| tell(queue, mb, db));
     let sent = api.map_or(Ok(0), |api| relay(api, &mut session, mb, db));
     session.logout().ok();
-    // A failure in one step does not stop the other; both are reported.
-    match (saved, sent) {
-        (Err(inbox), Err(sent)) => Err(format!("{inbox}; {sent}").into()),
-        (saved, sent) => Ok(saved? + sent?),
+    // A failure in one step does not stop the others; all are reported.
+    let steps = [saved, told.map(|_| 0), sent];
+    let errors: Vec<String> = steps.iter().filter_map(|step| step.as_ref().err().map(|e| e.to_string())).collect();
+    if errors.is_empty() { Ok(steps.into_iter().flatten().sum()) } else { Err(errors.join("; ").into()) }
+}
+
+/// The WhatsApp step: one message on the messaging queue for every saved mail of a category with a `whatsapp` part
+/// that was not told yet. Returns how many went.
+fn tell(queue: &Whatsapp, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
+    let mut told = 0;
+    for (category, to) in mb.categories.iter().filter_map(|c| Some((c, c.whatsapp.as_ref()?))) {
+        let waiting = db::to_tell(db, &mb.address, &category.name)?;
+        if waiting.is_empty() {
+            continue;
+        }
+        let url = std::env::var(&queue.queue_url_env).map_err(|_| format!("{} is not set (put it in .env)", queue.queue_url_env))?;
+        let agent = http_agent();
+        for mail in waiting {
+            whatsapp::publish(&agent, &url, &whatsapp::message(&category.name, to, &mail))?;
+            // shortcut: if this mark cannot be saved the message goes on the queue again next cycle, with the same id,
+            // and the notification service drops a repeated id
+            db::told(db, mail.id)?;
+            println!("    [mail {}] WhatsApp message on the queue, {} from {} to {}: {}", mail.id, category.name, to.sender, to.to, mail.subject.as_deref().unwrap_or("(no subject)"));
+            told += 1;
+        }
     }
+    Ok(told)
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(300)))
+            // Keep the response body of an error status, it says what was wrong.
+            .http_status_as_error(false)
+            .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build())
+            .build(),
+    )
 }
 
 /// The Sent step: saves and sends the mails that are not sent yet, and returns how many went.
 fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
     let key = std::env::var(&cfg.api_key_env).map_err(|_| format!("{} is not set (put it in .env)", cfg.api_key_env))?;
-    let (folder, uidvalidity, matching) = matching(session, mb)?;
+    let (folder, uidvalidity, newest) = sent_folder(session)?;
+    // Real time (no `since`): the newest Sent mail at the first look is the start mark; only later mails are sent.
+    let after = match db::last_uid(db, &mb.address, &folder, uidvalidity)? {
+        Some(mark) => mark,
+        None => {
+            db::set_last_uid(db, &mb.address, &folder, uidvalidity, newest)?;
+            newest
+        }
+    };
+    let matching = matching(session, mb, after)?;
     let at = SentFolder { mailbox: &mb.address, folder: &folder, uidvalidity };
     // A mail that already killed the engine three times is set aside, so the others are sent.
     for uid in db::relay_give_up(db, &at)? {
@@ -221,14 +295,7 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
     }
     println!("[{}] {} {folder}: {} mail(s) to send to the API", fetch::now(), mb.address, todo.len());
     let threads = if fetch::has_gmail_ids(session)? { fetch::fetch_gmail_thread_ids(mb, &folder, &todo.iter().copied().collect())? } else { Default::default() };
-    let agent = ureq::Agent::new_with_config(
-        ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(300)))
-            // Keep the response body of an error status, it says what was wrong.
-            .http_status_as_error(false)
-            .tls_config(ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).build())
-            .build(),
-    );
+    let agent = http_agent();
     let mut sent = 0;
     for uid in todo {
         if db::relay_bytes_last_day(db, &mb.address)? >= MAX_BYTES_PER_DAY {
@@ -253,7 +320,10 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
         // Gmail's own thread id when the server gives it, in the database and for the API.
         mail.thread_id = threads.get(&uid).cloned().or(mail.thread_id);
         // Kept in the database before the sending, so it is there whatever the API answers. Never saved twice.
-        db::save(db, &mb.address, &folder, &mail, raw, Some(SENT_CATEGORY))?;
+        if let Some(new) = db::save(db, &mb.address, &folder, &mail, raw, Some(SENT_CATEGORY))? {
+            println!("    {}  saved as mail {}, {SENT_CATEGORY} | {}", when(&mail), new.id, mail.subject.as_deref().unwrap_or("(no subject)"));
+            new.files.iter().for_each(|file| println!("        {file}"));
+        }
         let line = |what: &str| println!("    {}  {what} | {}", when(&mail), mail.subject.as_deref().unwrap_or("(no subject)"));
         let body = payload(&mb.address, &folder, threads.get(&uid).map(String::as_str), &mail);
         match post(&agent, cfg, &key, &body) {
@@ -310,7 +380,7 @@ mod tests {
     fn category_by_the_words_of_the_subject() {
         let list: Vec<Category> = [("reverse_auction", vec!["RA", "Reverse Auction", "Auction"]), ("tender_clarification", vec!["Clarification", "Required document"])]
             .into_iter()
-            .map(|(name, words)| Category { name: name.into(), words: words.into_iter().map(String::from).collect(), not_from: vec!["SuperProcure".into()] })
+            .map(|(name, words)| Category { name: name.into(), words: words.into_iter().map(String::from).collect(), not_from: vec!["SuperProcure".into()], whatsapp: None })
             .collect();
         let of = |subject: &str| category(&list, subject, "Brpl.Eauction@reliancegroupindia.com");
         // Real subjects of the mailbox.

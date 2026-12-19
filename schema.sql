@@ -28,7 +28,14 @@ ALTER TABLE emails
     ADD COLUMN IF NOT EXISTS files_not_read TEXT[], -- attachments the analysis could not read
     ADD COLUMN IF NOT EXISTS entry_proposed JSONB,  -- the sales register row and item rows this mail would become
     ADD COLUMN IF NOT EXISTS usage          JSONB,  -- tokens the LLM call used, as the API reports them; empty when a rule made the answer
-    ADD COLUMN IF NOT EXISTS model          TEXT;   -- the model that answered
+    ADD COLUMN IF NOT EXISTS model          TEXT,   -- the model that answered
+    ADD COLUMN IF NOT EXISTS notified_at    TIMESTAMPTZ, -- a Laser Power mail: when its WhatsApp message was put on the queue; empty = not told
+    -- The write step (src/gmail/write.rs). Empty = never to be written (HOLD, a dry-run row, or analysed before writing was on).
+    -- 'waiting' -> 'row' (register row in) -> 'items' (item rows in) -> 'written' (files on the row); 'refused' = left for a person.
+    ADD COLUMN IF NOT EXISTS write_state    TEXT,
+    ADD COLUMN IF NOT EXISTS docket_no      TEXT,   -- the register's own number of the row, e.g. ENQ-22547-25-26
+    ADD COLUMN IF NOT EXISTS sheet_row_id   BIGINT, -- Smartsheet's id of that register row
+    ADD COLUMN IF NOT EXISTS write_note     TEXT;   -- why it was refused, or which file could not be attached
 
 CREATE INDEX IF NOT EXISTS emails_thread ON emails (mailbox, thread_id);
 
@@ -38,9 +45,17 @@ CREATE TABLE IF NOT EXISTS attachments (
     filename     TEXT,
     content_type TEXT,
     is_inline    BOOLEAN NOT NULL,     -- shown inside the body, e.g. a logo in the signature
-    data         BYTEA NOT NULL,
-    size_bytes   INT GENERATED ALWAYS AS (octet_length(data)) STORED
+    data         BYTEA,                -- the file itself; empty when it is on Drive (drive_link) or a logo left out
+    size_bytes   INT
 );
+
+-- With [drive] the file goes to Google Drive and only its link is kept. size_bytes was worked out from data at first.
+ALTER TABLE attachments
+    ALTER COLUMN data DROP NOT NULL,
+    ALTER COLUMN size_bytes DROP EXPRESSION IF EXISTS,
+    ADD COLUMN IF NOT EXISTS kind          TEXT NOT NULL DEFAULT 'file', -- 'file' (from the mail) or 'print' (the mail as a PDF)
+    ADD COLUMN IF NOT EXISTS drive_file_id TEXT,
+    ADD COLUMN IF NOT EXISTS drive_link    TEXT;  -- opens the file in Drive (anyone with the link can view)
 
 CREATE INDEX IF NOT EXISTS attachments_email ON attachments (email_id);
 

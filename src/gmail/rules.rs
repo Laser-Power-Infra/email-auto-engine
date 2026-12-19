@@ -569,6 +569,8 @@ mod tests {
             enquiry_sheet: 1,
             types: [("purchase", "Purchase"), ("tender", "Tender"), ("laser", "Laser Tender")].map(|(k, v)| (k.to_string(), v.to_string())).into(),
             gem_sender: Some("Auto@Us.com".into()),
+            item_sheet: None,
+            write: false,
         };
         let register = Register {
             parties: vec!["CUSTOMER  INDIA LTD".into(), "GOVERNMENT-E-MARKETPLACE (GEM)".into()],

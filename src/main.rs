@@ -1,5 +1,6 @@
 mod config;
 mod db;
+mod drive;
 mod fetch;
 mod gmail;
 mod laserpower;
@@ -35,6 +36,20 @@ fn main() -> ExitCode {
         }
     }
     let flag = |name: &str| std::env::args().any(|a| a == name);
+    // Once, before [drive] is set: makes the Drive folder. Needs no config.toml.
+    if flag("--drive-setup") {
+        return match drive::setup() {
+            Ok(id) => {
+                println!("Drive folder \"{}\" made in the Google account of GOOGLE_REFRESH_TOKEN, anyone with the link can view.", drive::FOLDER_NAME);
+                println!("Put this in config.toml:\n\n[drive]\nfolder = \"{id}\"");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("Drive setup: {}", full(e.as_ref()));
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cfg = match config::load("config.toml") {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -48,6 +63,17 @@ fn main() -> ExitCode {
     }
     if flag("--estimate") {
         return exit(estimate(&cfg));
+    }
+    // Only the write step, once: for the mails already in line. Reads and analyses no mail.
+    if flag("--write") {
+        return exit(write(&cfg, &mut None));
+    }
+    if let Some(folder) = cfg.drive.as_ref().map(|drive| drive.folder.as_str()) {
+        if let Err(e) = drive::start(folder) {
+            eprintln!("Google Drive ([drive] in config.toml, GOOGLE_* in .env): {}", full(e.as_ref()));
+            return ExitCode::FAILURE;
+        }
+        println!("Google Drive: on, the files of new mails go to folder {folder}");
     }
     // The GTP feed answers only while the engine keeps running, not for a single cycle.
     if !flag("--once") {
@@ -104,7 +130,8 @@ fn estimate(cfg: &config::Config) -> bool {
 }
 
 /// One cycle: saves the new mails of the gmail-flow mailboxes, saves the category mails of the laserpower-flow mailboxes and
-/// sends their sent mails to the API, then works out the register rows of the waiting gmail-flow mails.
+/// sends their sent mails to the API, then works out the register rows of the waiting gmail-flow mails and writes the
+/// WRITE rows into Smartsheet.
 /// A failure in one mailbox does not stop the others.
 fn cycle(cfg: &config::Config) -> bool {
     let url = std::env::var("DATABASE_URL").unwrap_or_default();
@@ -122,7 +149,7 @@ fn cycle(cfg: &config::Config) -> bool {
             // fetch prints what arrived in each folder, and why each mail was saved or not.
             config::Flow::Gmail => fetch::run(mb, &mut db),
             // Prints each mail it saves or gives to the API. Before the sales register step, which can take minutes.
-            config::Flow::Laserpower => laserpower::run(cfg.laserpower.as_ref(), mb, &mut db),
+            config::Flow::Laserpower => laserpower::run(cfg.laserpower.as_ref(), cfg.whatsapp.as_ref(), mb, &mut db),
         };
         if let Err(e) = result {
             eprintln!("{}: {}", mb.address, full(e.as_ref()));
@@ -140,7 +167,30 @@ fn cycle(cfg: &config::Config) -> bool {
             }
         }
     }
-    ok
+    // After the analysis, so a row worked out in this cycle is written in this cycle.
+    write(cfg, &mut Some(db)) && ok
+}
+
+/// The write step (`[smartsheet] write = true`): puts the WRITE rows in line into Smartsheet. `db` is opened when not given.
+fn write(cfg: &config::Config, db: &mut Option<postgres::Client>) -> bool {
+    let Some(sheet) = cfg.smartsheet.as_ref().filter(|sheet| sheet.write) else {
+        return true;
+    };
+    let result = match db {
+        Some(db) => gmail::write::run(sheet, db),
+        None => db::connect(&std::env::var("DATABASE_URL").unwrap_or_default()).and_then(|mut db| gmail::write::run(sheet, &mut db)),
+    };
+    match result {
+        Ok(0) => true,
+        Ok(done) => {
+            println!("[{}] Smartsheet: {done} mail(s) written", fetch::now());
+            true
+        }
+        Err(e) => {
+            eprintln!("Smartsheet: {}", full(e.as_ref()));
+            false
+        }
+    }
 }
 
 #[cfg(test)]

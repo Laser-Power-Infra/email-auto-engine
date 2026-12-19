@@ -81,24 +81,25 @@ pub struct FeedFile {
 }
 
 /// Pictures placed inside the body are almost always logos, so the feed leaves them out, as the entry form's file list does.
-const A_REAL_FILE: &str = "a.filename IS NOT NULL AND NOT (a.is_inline AND coalesce(a.content_type, '') LIKE 'image/%')";
+/// The mail's PDF print is not one of its files.
+const A_REAL_FILE: &str = "a.kind = 'file' AND a.filename IS NOT NULL AND NOT (a.is_inline AND coalesce(a.content_type, '') LIKE 'image/%')";
 
 pub fn feed_files(db: &mut Client, email_ids: &[i64]) -> Result<Vec<FeedFile>> {
     let sql = format!("SELECT a.id, a.email_id, a.filename, a.size_bytes FROM attachments a WHERE a.email_id = ANY($1) AND {A_REAL_FILE} ORDER BY a.email_id, a.id");
     let rows = db.query(sql.as_str(), &[&email_ids])?;
-    Ok(rows.iter().map(|r| FeedFile { id: r.get(0), email_id: r.get(1), name: r.get(2), size: r.get(3) }).collect())
+    Ok(rows.iter().map(|r| FeedFile { id: r.get(0), email_id: r.get(1), name: r.get(2), size: r.get::<_, Option<i32>>(3).unwrap_or(0) }).collect())
 }
 
-/// One attachment as (name, type, content), only when its mail's thread has a register row: the feed never serves
-/// a file of a mail that is no enquiry.
-pub fn feed_file(db: &mut Client, id: i64) -> Result<Option<(String, Option<String>, Vec<u8>)>> {
+/// One attachment as (name, type, content, or else its Drive file id), only when its mail's thread has a register row:
+/// the feed never serves a file of a mail that is no enquiry.
+pub fn feed_file(db: &mut Client, id: i64) -> Result<Option<(String, Option<String>, Option<Vec<u8>>, Option<String>)>> {
     let sql = format!(
-        "SELECT a.filename, a.content_type, a.data FROM attachments a JOIN emails e ON e.id = a.email_id
+        "SELECT a.filename, a.content_type, a.data, a.drive_file_id FROM attachments a JOIN emails e ON e.id = a.email_id
          WHERE a.id = $1 AND {A_REAL_FILE}
            AND EXISTS (SELECT 1 FROM emails r WHERE r.entry_proposed IS NOT NULL
                        AND (r.id = e.id OR (e.thread_id IS NOT NULL AND r.mailbox = e.mailbox AND r.thread_id = e.thread_id)))"
     );
-    Ok(db.query_opt(sql.as_str(), &[&id])?.map(|r| (r.get(0), r.get(1), r.get(2))))
+    Ok(db.query_opt(sql.as_str(), &[&id])?.map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))))
 }
 
 /// Highest mail number already checked in this folder. None when the folder was never looked at,
@@ -120,11 +121,20 @@ pub fn set_last_uid(db: &mut Client, mailbox: &str, folder: &str, uidvalidity: u
     Ok(())
 }
 
-/// Saves the mail and its attachments together. Returns false when this mail was already saved.
+/// A newly saved mail: its number in the database, and one log line per file put on Drive or left out.
+pub struct Saved {
+    pub id: i64,
+    pub files: Vec<String>,
+}
+
+/// Saves the mail and its attachments together. Returns None when this mail was already saved.
+/// With `[drive]` each file (and a sales mail's PDF print) goes to Drive first and the row keeps its link instead.
 /// `category` None: a sales mail, it waits for the analysis step ('pending'). With a category (the Laser Power step
 /// already knows it) the mail is only kept: status 'saved', no step picks it up.
-pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[u8], category: Option<&str>) -> Result<bool> {
-    // One transaction, so a mail is never stored without its attachments.
+pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[u8], category: Option<&str>) -> Result<Option<Saved>> {
+    // One transaction, so a mail is never stored without its attachments. A failed upload undoes the mail too, so
+    // the next cycle tries it again.
+    // shortcut: files uploaded before such a failure stay on Drive and are uploaded once more; fine while failures are rare
     let mut tx = db.transaction()?;
     let row = tx.query_opt(
         "INSERT INTO emails (mailbox, folder, message_id, thread_id, in_reply_to, sender, subject, sent_at, body_text, body_html, raw, category, status)
@@ -137,22 +147,62 @@ pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[
             &mail.subject, &mail.sent_at, &mail.body_text, &mail.body_html, &raw, &category,
         ],
     )?;
-    let Some(row) = row else { return Ok(false) };
+    let Some(row) = row else { return Ok(None) };
     let email_id: i64 = row.get(0);
-    for file in &mail.attachments {
+    let print = crate::drive::print(mailbox, mail, category);
+    let files = mail.attachments.iter().map(|file| (file, "file")).chain(print.iter().map(|file| (file, "print")));
+    let (mut lines, mut logos) = (Vec::new(), 0);
+    for (file, kind) in files {
+        let kept = crate::drive::keep(mailbox, email_id, file)?;
+        let name = file.filename.as_deref().unwrap_or("(no name)");
+        match (&kept.drive_link, &kept.data) {
+            (Some(link), _) => lines.push(format!("on Drive{}: {name} {link}", if kind == "print" { " (the mail as PDF)" } else { "" })),
+            (None, None) => logos += 1,
+            (None, Some(_)) => {}
+        }
         tx.execute(
-            "INSERT INTO attachments (email_id, filename, content_type, is_inline, data) VALUES ($1, $2, $3, $4, $5)",
-            &[&email_id, &file.filename, &file.content_type, &file.is_inline, &file.data],
+            "INSERT INTO attachments (email_id, filename, content_type, is_inline, data, size_bytes, kind, drive_file_id, drive_link)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+            &[&email_id, &file.filename, &file.content_type, &file.is_inline, &kept.data, &(file.data.len() as i32), &kind, &kept.drive_file_id, &kept.drive_link],
         )?;
     }
     tx.commit()?;
-    Ok(true)
+    if logos > 0 {
+        lines.push(format!("{logos} picture(s) inside the body (logos) left out"));
+    }
+    Ok(Some(Saved { id: email_id, files: lines }))
 }
 
 /// When the newest saved mail of this mailbox was sent, on the office clock ("MM-DD HH:MM"). None when nothing is saved yet.
 pub fn newest_saved(db: &mut Client, mailbox: &str) -> Result<Option<String>> {
     let row = db.query_one("SELECT to_char(max(sent_at) AT TIME ZONE 'Asia/Kolkata', 'MM-DD HH24:MI') FROM emails WHERE mailbox = $1", &[&mailbox])?;
     Ok(row.get(0))
+}
+
+/// A saved mail whose WhatsApp message still has to go.
+pub struct ToTell {
+    pub id: i64,
+    pub sender: String,
+    pub subject: Option<String>,
+    /// "DD Mon YYYY, HH:MM" on the office clock.
+    pub date: Option<String>,
+}
+
+/// The saved mails of this mailbox and category that were not told on WhatsApp yet, oldest first.
+pub fn to_tell(db: &mut Client, mailbox: &str, category: &str) -> Result<Vec<ToTell>> {
+    let rows = db.query(
+        "SELECT id, sender, subject, to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY, HH24:MI') FROM emails
+         WHERE mailbox = $1 AND category = $2 AND status = 'saved' AND notified_at IS NULL
+         ORDER BY sent_at NULLS LAST, id LIMIT 20",
+        &[&mailbox, &category],
+    )?;
+    Ok(rows.iter().map(|r| ToTell { id: r.get(0), sender: r.get(1), subject: r.get(2), date: r.get(3) }).collect())
+}
+
+/// Marks the mail as told: its WhatsApp message is on the queue.
+pub fn told(db: &mut Client, email_id: i64) -> Result<()> {
+    db.execute("UPDATE emails SET notified_at = now() WHERE id = $1", &[&email_id])?;
+    Ok(())
 }
 
 /// One Sent folder, as the Laser Power step keeps its notes (table `relayed`).
@@ -258,15 +308,10 @@ pub fn give_up(db: &mut Client, mailboxes: &[String]) -> Result<Vec<(i64, Option
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
+/// The mail's files, read from the saved mail itself: with `[drive]` the attachments table keeps only links.
 pub fn attachments(db: &mut Client, email_id: i64) -> Result<Vec<Attachment>> {
-    let rows = db.query(
-        "SELECT filename, content_type, is_inline, data FROM attachments WHERE email_id = $1 ORDER BY id",
-        &[&email_id],
-    )?;
-    Ok(rows
-        .iter()
-        .map(|r| Attachment { filename: r.get(0), content_type: r.get(1), is_inline: r.get(2), data: r.get(3) })
-        .collect())
+    let raw: Vec<u8> = db.query_one("SELECT raw FROM emails WHERE id = $1", &[&email_id])?.get(0);
+    Ok(crate::fetch::parse(&raw).map(|mail| mail.attachments).unwrap_or_default())
 }
 
 /// An earlier mail of the same thread that already has a register row, if there is one: this mail is then likely a reminder.
@@ -301,6 +346,44 @@ pub fn save_analysis(
     Ok(())
 }
 
+/// Puts an analysed mail in line for the write step. A mail already written or refused is never put in line again.
+pub fn queue_write(db: &mut Client, email_id: i64) -> Result<()> {
+    db.execute("UPDATE emails SET write_state = 'waiting' WHERE id = $1 AND write_state IS NULL", &[&email_id])?;
+    Ok(())
+}
+
+/// A mail the write step still has work on.
+pub struct ToWrite {
+    pub id: i64,
+    /// 'waiting', 'row' or 'items': what is already in Smartsheet (schema.sql).
+    pub state: String,
+    /// `entry_proposed`, as text.
+    pub row: String,
+    pub raw: Vec<u8>,
+    pub docket_no: Option<String>,
+    pub sheet_row_id: Option<i64>,
+}
+
+/// The mails the write step still has work on, oldest first, so dockets are numbered in the order the mails came.
+pub fn to_write(db: &mut Client, limit: i64) -> Result<Vec<ToWrite>> {
+    let rows = db.query(
+        "SELECT id, write_state, entry_proposed::text, raw, docket_no, sheet_row_id FROM emails
+         WHERE write_state IN ('waiting', 'row', 'items') AND entry_proposed IS NOT NULL ORDER BY sent_at NULLS LAST, id LIMIT $1",
+        &[&limit],
+    )?;
+    Ok(rows.iter().map(|r| ToWrite { id: r.get(0), state: r.get(1), row: r.get(2), raw: r.get(3), docket_no: r.get(4), sheet_row_id: r.get(5) }).collect())
+}
+
+/// Notes how far the write step got with a mail. An empty value keeps what was noted before.
+pub fn write_progress(db: &mut Client, email_id: i64, state: &str, docket_no: Option<&str>, sheet_row_id: Option<i64>, note: Option<&str>) -> Result<()> {
+    db.execute(
+        "UPDATE emails SET write_state = $2, docket_no = COALESCE($3, docket_no), sheet_row_id = COALESCE($4, sheet_row_id),
+                write_note = COALESCE($5, write_note) WHERE id = $1",
+        &[&email_id, &state, &docket_no, &sheet_row_id, &note],
+    )?;
+    Ok(())
+}
+
 /// The `usage` numbers of every LLM call of the last 24 hours, for the money limit.
 pub fn usage_last_day(db: &mut Client) -> Result<Vec<String>> {
     let rows = db.query("SELECT usage::text FROM emails WHERE usage IS NOT NULL AND analysed_at > now() - interval '24 hours'", &[])?;
@@ -322,9 +405,9 @@ mod tests {
         // First mail of a chain.
         let raw = b"From: a@b.com\r\nMessage-ID: <first@b.com>\r\nDate: Thu, 10 Dec 2026 10:30:00 +0530\r\n\r\nhi\r\n";
         let mail = parse(raw).unwrap();
-        assert!(save(&mut db, "test@local", "INBOX", &mail, raw, None).unwrap());
+        assert!(save(&mut db, "test@local", "INBOX", &mail, raw, None).unwrap().is_some());
         // the same mail seen again in Trash is not saved twice
-        assert!(!save(&mut db, "test@local", "Trash", &mail, raw, None).unwrap());
+        assert!(save(&mut db, "test@local", "Trash", &mail, raw, None).unwrap().is_none());
 
         // A reply with one attachment: a new row in the same thread.
         let raw_reply = b"From: a@b.com\r\nMessage-ID: <second@b.com>\r\nIn-Reply-To: <ours@x.com>\r\n\
@@ -334,11 +417,11 @@ mod tests {
             --XX\r\nContent-Type: application/pdf; name=\"q.pdf\"\r\nContent-Disposition: attachment; filename=\"q.pdf\"\r\n\
             Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--XX--\r\n";
         let reply = parse(raw_reply).unwrap();
-        assert!(save(&mut db, "test@local", "INBOX", &reply, raw_reply, None).unwrap());
+        assert!(save(&mut db, "test@local", "INBOX", &reply, raw_reply, None).unwrap().is_some());
 
         // A mail saved with its category (the Laser Power step) is kept as it is: it never waits for the analysis step.
         let raw_kept = b"From: a@b.com\r\nSubject: RA notice\r\nMessage-ID: <kept@b.com>\r\nDate: Sat, 12 Dec 2026 10:30:00 +0530\r\n\r\nhi\r\n";
-        assert!(save(&mut db, "test@local", "INBOX", &parse(raw_kept).unwrap(), raw_kept, Some("reverse_auction")).unwrap());
+        assert!(save(&mut db, "test@local", "INBOX", &parse(raw_kept).unwrap(), raw_kept, Some("reverse_auction")).unwrap().is_some());
         let kept = db.query_one("SELECT status, category FROM emails WHERE mailbox = 'test@local' AND message_id = 'kept@b.com'", &[]).unwrap();
         assert_eq!((kept.get::<_, String>(0).as_str(), kept.get::<_, String>(1).as_str()), ("saved", "reverse_auction"));
         db.execute("DELETE FROM emails WHERE mailbox = 'test@local' AND message_id = 'kept@b.com'", &[]).unwrap();
@@ -407,7 +490,7 @@ mod tests {
         // The reply's file is listed and served: its thread has a register row.
         let listed = feed_files(&mut db, &[waiting[0].id, waiting[1].id]).unwrap();
         assert_eq!(listed.iter().map(|f| (f.email_id, f.name.as_str(), f.size)).collect::<Vec<_>>(), vec![(waiting[1].id, "q.pdf", 9)]);
-        assert_eq!(feed_file(&mut db, listed[0].id).unwrap().unwrap().2, b"%PDF-1.4\n");
+        assert_eq!(feed_file(&mut db, listed[0].id).unwrap().unwrap().2.as_deref(), Some(&b"%PDF-1.4\n"[..]));
         // Without a register row anywhere in the thread, the same file is not served.
         db.execute("UPDATE emails SET entry_proposed = NULL WHERE id = $1", &[&waiting[0].id]).unwrap();
         assert!(feed_file(&mut db, listed[0].id).unwrap().is_none());

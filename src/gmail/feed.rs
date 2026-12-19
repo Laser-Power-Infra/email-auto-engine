@@ -130,7 +130,13 @@ fn docket_emails(token_env: &str, sheet_id: u64, docket: &str) -> Result<Value, 
 
 fn file(id: i64) -> Result<Reply, Failure> {
     let found = db::feed_file(&mut database()?, id).map_err(|e| (500, "the database could not be read", e.to_string()))?;
-    let (name, kind, body) = found.ok_or((404, "no such route or file", format!("file {id} is not a file of an enquiry mail")))?;
+    let (name, kind, data, drive_file) = found.ok_or((404, "no such route or file", format!("file {id} is not a file of an enquiry mail")))?;
+    // A file of a newer mail is on Drive: it is fetched from there, so the caller gets the same answer as before.
+    let body = match (data, drive_file) {
+        (Some(data), _) => data,
+        (None, Some(drive_file)) => crate::drive::download(&drive_file).map_err(|e| (502, "the file could not be read from Drive", e.to_string()))?,
+        (None, None) => return Err((404, "no such route or file", format!("file {id} is not kept"))),
+    };
     Ok(Reply { status: 200, kind: kind.unwrap_or("application/octet-stream".into()), name: Some(name), body })
 }
 

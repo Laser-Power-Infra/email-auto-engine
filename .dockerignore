@@ -4,3 +4,5 @@ target
 .env*
 config.toml
 compare*.csv
+credentials.json
+token.json

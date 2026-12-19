@@ -25,7 +25,7 @@ For a company (Google Workspace) mailbox the admin must allow IMAP and app passw
 ## 2. Fill in the two settings files
 
 1. Copy `.env.example` to `.env` and paste the app passwords (`MAILBOX_A_PASSWORD`, `MAILBOX_B_PASSWORD`) and, for the sales register, a Smartsheet token as `SMARTSHEET_API_TOKEN`. Only if you switch the LLM step on, also paste a Claude API key from <https://platform.claude.com> as `ANTHROPIC_API_KEY`. `.env` is never committed.
-2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. A Laser Power mailbox, whose sent mails go to a POST API and whose Inbox mails are saved by category, gets `flow = "laserpower"`, `sent_to`, `since` and `categories` instead (see section 9). Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
+2. Copy `config.example.toml` to `config.toml`. For each mailbox set the address, `host = "imap.gmail.com"`, the senders to keep, and whether to read Trash. A Laser Power mailbox, whose sent mails go to a POST API and whose Inbox mails are saved by category, gets `flow = "laserpower"`, `sent_to` and `categories` instead (see section 9). Fill in `[smartsheet]`, or delete that block to only collect mails. Leave `[analysis]` commented out to run without any LLM.
 
 ## 3. Test the access
 
@@ -74,8 +74,8 @@ SELECT entry_proposed->'enquiry', entry_proposed->'items', entry_proposed->'prob
 -- rows that need a person, by reason
 SELECT regexp_replace(p, ':.*', '') AS reason, count(*) FROM emails, jsonb_array_elements_text(entry_proposed->'problems') p GROUP BY 1 ORDER BY 2 DESC;
 
--- attachments of a mail
-SELECT filename, content_type, size_bytes FROM attachments WHERE email_id = 1;
+-- attachments of a mail, and where each one is (drive_link opens it; with [drive] the file is not in the database)
+SELECT filename, kind, size_bytes, drive_link FROM attachments WHERE email_id = 1;
 
 -- what the LLM calls used, per day (tokens as the API reports them)
 SELECT analysed_at::date AS day, model, count(*) AS calls,
@@ -97,11 +97,11 @@ On the server, in `D:/email-auto-engine` (the script reads the database through 
 
 This reads the rows people made in the two sheets since that date, matches them with the saved mails (by Reference No, then by subject and customer email), prints how many values are the same, and writes every row to `compare.csv`. The file holds customer data and is not committed.
 
-## 7. Run on the server (dry run)
+## 7. Run on the server
 
 The server runs the same engine from an image that GitHub Actions builds (`.github/workflows/deploy.yml`): every push to `main` runs the unit tests, builds `ghcr.io/laser-power-infra/email-auto-engine`, and the server's self-hosted runner pulls it into `D:/email-auto-engine` (`docker-compose.yml`). The heavy build never runs on a developer PC.
 
-It is a **dry run**: nothing is written to Smartsheet. For every mail that becomes a row, the console shows what the entry form would send: its fields, one per line, with the files it carries, and the item rows as a table (the item name last, so the columns stay in line). A field the engine does not fill (the Docket No is Smartsheet's own number, the UIC box stays unchecked) is left empty.
+Without `write = true` it is a **dry run**: nothing is written to Smartsheet (see "Write to Smartsheet" below). For every mail that becomes a row, the console shows what the entry form would send: its fields, one per line, with the files it carries, and the item rows as a table (the item name last, so the columns stay in line). A field the engine does not fill (the Docket No is Smartsheet's own number, the UIC box stays unchecked) is left empty.
 
 ```
 [mail 231] Sales Enquiry 3: WRITE
@@ -139,7 +139,7 @@ Once, by hand, on the server:
      SMARTSHEET_API_TOKEN=<token>
      CLAUDE_API_KEY=<key, only if [analysis] is on in config.toml>
      ```
-   - `config.toml`: as on the development PC, but without the `since` line, so it reads only mails that arrive after its first start.
+   - `config.toml`: as on the development PC. Without `since` lines it reads only mails that arrive after its first start.
 3. Push to `main` (or re-run the workflow). The deploy job stops with a message while one of the two files is missing.
 
 | What | Command (in `D:/email-auto-engine`) |
@@ -148,6 +148,60 @@ Once, by hand, on the server:
 | Only the row headers, with WRITE or HOLD | `docker compose logs email-auto-engine \| Select-String "\[mail "` |
 | Match with what people entered | `.\compare.ps1 -Since 2026-12-15 -DbUser <user>` |
 | Stop / start | `docker compose stop email-auto-engine` / `docker compose up -d` |
+
+### Write to Smartsheet
+
+With these two lines in `[smartsheet]` the dry run ends, and every new WRITE row goes into the sheets, one mail at a time, in the same cycle as its analysis:
+
+```toml
+item_sheet = 5887687107235716   # SALES ENQUIRY ITEM LIST ERP 11
+write      = true
+```
+
+For each mail (`src/gmail/write.rs`):
+
+1. **Register row** in "Sales Enquiry 3", with the fields the entry form fills: enquiry date, party, email, subject, Reference No, contact person and number. It goes right under the last row that has a Docket No, as a form row does, so Smartsheet copies that row's formulas (Account Holder, Duplicate no, ...) into it. Smartsheet gives it the Docket No. Tender/ Purchase and the UIC box stay empty, as with the form. The rows show the token's user (puja.agarwal) as "Created By".
+2. **Item rows** in the item list, under that Docket No: DOCKET NO., PARTY ITEM NAME, QTY, Unit. Only the items with a clear quantity and unit go in; an unclear one is left out, and the row shows it in the log.
+3. **Files** on the register row: the mail's print `Gmail - <subject>.pdf` (made by the engine in Gmail's print layout, text only), then the mail's own files, without the pictures inside the body. A dash or quote in a file name is made plain (`–` becomes `-`).
+
+What is not written:
+
+- A **HOLD** row (no party from the dropdown, no reference number): it waits for a person, as before.
+- A **later mail of a thread** that already has a row (a reminder).
+- A row whose **Reference No is already in the register**: someone entered it by hand. It is noted `refused` with the Docket No found.
+- Mails analysed **before** `write = true`: they never come through that point again.
+
+Each stage is noted in `emails.write_state` (`waiting`, `row`, `items`, `written`, or `refused`), with `docket_no`, `sheet_row_id` and `write_note`, so a stage that went through is never done twice. If Smartsheet cannot be reached, the mail waits and goes on from where it stopped in the next cycle.
+
+```sql
+SELECT id, write_state, docket_no, write_note, subject FROM emails WHERE write_state IS NOT NULL ORDER BY id DESC;
+UPDATE emails SET write_state = 'waiting' WHERE id = …;   -- put one mail (a HOLD a person fixed, or a refused one) in line
+```
+
+`--write` runs only the write step once, for the mails in line, without reading or analysing any mail: `iex "$run rust:1 cargo run -- --write"`.
+
+### Follow one mail in the log
+
+Every mail gets its number when it is saved, and every later step names it: `saved as mail 317`, then `[mail 317] …` for the register row, the Smartsheet write and the WhatsApp message. Its Drive files are listed right under the save line and start with the same number. On the server:
+
+```
+docker logs email-auto-engine 2>&1 | grep -w "mail 317"
+```
+
+```
+    12-19 14:18  saved as mail 317: enquiry@laserpowerinfra.com | Fwd: Enquiry for Rates of Cable
+        on Drive: Spec.pdf https://drive.google.com/file/d/…/view
+        on Drive (the mail as PDF): Gmail - Fwd_ Enquiry for Rates of Cable.pdf https://drive.google.com/file/d/…/view
+        3 picture(s) inside the body (logos) left out
+[mail 317] Sales Enquiry 3: WRITE
+[mail 317] Smartsheet: register row added
+[mail 317] Smartsheet: ENQ-22551-25-26, 1 item row(s) added
+[mail 317] Smartsheet: attached Gmail - Fwd_ Enquiry for Rates of Cable.pdf
+[mail 317] Smartsheet: attached Spec.pdf
+[mail 317] written to Smartsheet as ENQ-22551-25-26 | Enquiry for Rates of Cable
+```
+
+A Laser Power mail shows `saved as mail 320, tender_clarification: …` and then `[mail 320] WhatsApp message on the queue …`; a sent mail shows `saved as mail 321, send_armouring` and then whether the API took it.
 
 ## 8. GTP feed
 
@@ -193,29 +247,41 @@ For a mailbox with `flow = "laserpower"` the engine saves three kinds of mail, e
 | a name from `categories`, for example `reverse_auction` | **Inbox** mails whose subject holds one of the category's words | yes | no |
 | `send_armouring` | **Sent** mails that went to one of the `sent_to` addresses (To, Cc or Bcc) | yes | yes, with their files |
 
-Only mails on or after the `since` date are read. Both folders are opened read-only.
+Real time: only mails that arrive (Inbox) or are sent (Sent) after the engine's first start are read. A `since` date reads the past from that date on instead. Both folders are opened read-only.
 
-Settings in `config.toml`:
+**Each mailbox has its own lists.** There can be several Laser Power mailboxes. Each has its own block in `config.toml`, with its own password line, its own `categories` and its own `sent_to`. The engine works on one mailbox at a time and uses only that mailbox's lists. In the example below, auction mails are taken only from the first mailbox and clarification mails only from the second: a clarification mail in the first mailbox's Inbox is not saved, because that mailbox has no such category. In the database the column `mailbox` says which mailbox a mail came from.
 
 ```toml
+# Its auction mails are saved, and its sent mails go to the API.
 [[mailbox]]
 address      = "someone@laserpowerinfra.com"
 flow         = "laserpower"
 host         = "imap.gmail.com"
 password_env = "MAILBOX_B_PASSWORD"
 sent_to      = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
-since        = "2026-12-15"     # start date, needed
 categories = [
-    { name = "reverse_auction",      words = ["RA", "Reverse Auction", "Auction"], not_from = ["superprocure"] },
+    { name = "reverse_auction", words = ["RA", "Reverse Auction", "Auction"], not_from = ["superprocure"], whatsapp = { sender = "puja", to = "120363000000000000@g.us" } },
+]
+
+# Only its tender clarification mails are saved. No `sent_to`, so its Sent folder is not read.
+[[mailbox]]
+address      = "sales@laserpowerinfra.com"
+flow         = "laserpower"
+host         = "imap.gmail.com"
+password_env = "MAILBOX_C_PASSWORD"
+categories = [
     { name = "tender_clarification", words = ["Clarification", "Required document"] },
 ]
 
 [laserpower]
 post_url    = "https://your-server/api/laserpower/sent-mail"
 api_key_env = "LASERPOWER_POST_KEY"   # name of the line in .env that holds the key
+
+[whatsapp]
+queue_url_env = "AMQP_URL"            # name of the line in .env that holds the messaging queue's address
 ```
 
-Without the `[laserpower]` block the Sent folder is not read. Without `categories` the Inbox is not read.
+A mailbox needs at least one of the two lists. Without a `sent_to` list, or without the `[laserpower]` block, the Sent folder is not read. Without `categories` the Inbox is not read.
 
 **The Inbox categories.** Every cycle the engine reads the headers of the mails that arrived since its last look, and saves the mails whose **subject** fits a category. The body is not looked at: words like "clarification" stand in too many signatures and newsletters.
 
@@ -223,7 +289,22 @@ Without the `[laserpower]` block the Sent folder is not read. Without `categorie
 - `not_from` (optional) leaves senders out: a mail whose sender address holds one of these texts never gets the category. `superprocure` keeps SuperProcure's "Auction Start Notification" mails (transport) out of `reverse_auction`. Such a mail is not saved.
 - A subject that fits two categories gets the first one of the list.
 - A mail of this mailbox is saved only with a category. The category is never empty and never `other`: a mail that fits no rule is not saved.
-- To change a category, change its words in `config.toml` and restart. The new words count for mails that arrive from then on. To read the Inbox again from the `since` date: `DELETE FROM folder_state WHERE mailbox = '<address>' AND folder = 'INBOX';` (a mail already saved is not saved twice).
+- To change a category, change its words in `config.toml` and restart. The new words count for mails that arrive from then on. To read the Inbox again from a date: set `since` to it, then `DELETE FROM folder_state WHERE mailbox = '<address>' AND folder = 'INBOX';` (a mail already saved is not saved twice).
+
+**A WhatsApp message for a new mail.** A category with a `whatsapp` part tells every newly saved mail once on WhatsApp. The engine does not send it itself: it puts one message on the messaging queue of the notification service (exchange `notifications`, the address in the `.env` line that `[whatsapp] queue_url_env` names), and that service sends it. A category without the part sends nothing.
+
+- `sender` is the number it is sent from, by the notification service's names: `puja` or `reminder_engine`. `to` is a group id (`1203...@g.us`) or a phone number with country code, digits only. The notification service's lookup page lists the group ids: `http://<server>:6025/whatsapp/groups?sender=puja`.
+- The text is a title made from the category's name, then the subject, the sender and the date:
+
+  ```
+  *Reverse Auction mail*
+  *Subject:* REVERSE AUCTION for Award of work ...
+  *From:* buyer@customer.in
+  *Date:* 18 Dec 2026, 09:56
+  ```
+
+- A mail is told once: when the queue has taken the message, the mail is marked (`emails.notified_at`). If the queue cannot be reached, the mail stays unmarked and the message goes in a later cycle. To tell a mail again: `UPDATE emails SET notified_at = NULL WHERE id = …` (the notification service may drop it as a repeat for some time, since the message of one mail always has the same `id`).
+- Whether the message reached WhatsApp is the notification service's matter; its log names every message by `id`.
 
 **Where the mails are.** In the same tables as the sales mails, `emails` and `attachments`, with `category` filled and `status = 'saved'`. They get no register row and no LLM call, and the GTP feed never gives them out.
 
@@ -282,6 +363,23 @@ DELETE FROM relayed WHERE uid = 12345;                           -- send this on
 ```
 
 Google blocks an account's IMAP for about a day after 2,500 MB of downloads in a day. The engine stops for the day at 1,500 MB per mailbox. With a recent `since` date this is never reached; it matters only when `since` is set years back.
+
+## 10. Files on Google Drive
+
+With a `[drive]` block every file of a new mail goes to one folder of Puja's Google Drive, and the `attachments` row keeps its link instead of the file. This covers all three mailboxes. Mails saved before stay as they were, with the file in `data`.
+
+- **Folder:** `Email engine`, with one subfolder per mailbox. A file is named `<mail id> - <file name>`. The folder is shared as "anyone with the link can view", and what is put inside it is shared the same way.
+- **Row:** `drive_file_id` and `drive_link` (the link opens the file in Drive). `data` stays empty and `size_bytes` keeps the size. `kind` is `file`, or `print` for a laserentry mail's PDF print ("Gmail - subject.pdf"): every laserentry mail gets one, so a mail without attachments still has a file to open.
+- **Logos** placed inside the body are not uploaded. Their row has no data and no link.
+- **When Drive fails:** an upload error (login, network, Drive down) leaves the mail unsaved and the folder's mark unmoved, so the next cycle tries again; nothing is lost. A file Drive refuses outright (`400`) is kept in `data` instead, and the log says so.
+- **Who reads the files:** the analysis and the Smartsheet write read them from the saved mail (`emails.raw`, which still holds the whole mail). The GTP feed fetches a Drive file and serves it as before, and it does not list the print.
+- **Login:** the OAuth client and refresh token of Puja's account in `.env` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`; scope `drive.file`, so the engine sees only what it made). The engine logs in once at the start and stops there if the login or the folder is wrong.
+- **Setup, once:** `cargo run -- --drive-setup` makes the folder and prints the `[drive]` block for `config.toml`.
+
+```sql
+-- the files of a mail, with their links
+SELECT a.id, a.kind, a.filename, a.drive_link FROM attachments a WHERE a.email_id = 1 ORDER BY a.id;
+```
 
 ## Architecture
 

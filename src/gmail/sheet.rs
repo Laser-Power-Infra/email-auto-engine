@@ -1,5 +1,5 @@
 //! The sales register in Smartsheet: reads its party list and its history, and works out the row a mail would become.
-//! Nothing here writes to Smartsheet.
+//! The write step (write.rs) puts the rows in.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -8,7 +8,7 @@ const API: &str = "https://api.smartsheet.com/2.0";
 const PAGE: u64 = 500;
 
 /// Column titles carry double spaces, so compare with single ones.
-fn squash(text: &str) -> String {
+pub fn squash(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -20,7 +20,7 @@ pub struct Register {
     pub party_by_email: HashMap<String, String>,
 }
 
-fn get(agent: &ureq::Agent, token: &str, path: &str) -> Result<Value, String> {
+pub fn get(agent: &ureq::Agent, token: &str, path: &str) -> Result<Value, String> {
     let mut response = agent
         .get(format!("{API}/{path}"))
         .header("Authorization", format!("Bearer {token}"))
@@ -235,6 +235,17 @@ pub fn print_name(subject: &str) -> String {
     format!("Gmail - {}.pdf", subject.trim().replace([':', '/', '\\', '?', '*', '"', '<', '>', '|'], "_"))
 }
 
+/// A problem that keeps the register row out of the sheet: it waits for a person (HOLD).
+fn stops_the_row(problem: &str) -> bool {
+    problem.starts_with("party not in the list") || problem.starts_with("no reference number")
+}
+
+/// Whether the write step may enter the row: no problem keeps it out, and it is not a later mail of a thread that
+/// already has a row (a reminder). An unclear item does not keep the row out; only that item is left out.
+pub fn writable(row: &Value) -> bool {
+    row["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).all(|problem| !stops_the_row(problem) && !problem.starts_with("same thread as mail"))
+}
+
 /// What a row (as `proposed` or `gem_row` made it, with its `files`) would put into the two sheets, laid out to be read
 /// on a console: the register row as the entry form sends it, one field per line with its files, and the item rows as
 /// a table. A field the engine does not fill (the Docket No is Smartsheet's own number) stays empty.
@@ -244,7 +255,7 @@ pub fn log_lines(mail_id: i64, row: &Value) -> Vec<String> {
     let enquiry = &row["enquiry"];
     let text = |value: &Value| value.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     let problems: Vec<&str> = row["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let stops_the_row = |problem: &&str| problem.starts_with("party not in the list") || problem.starts_with("no reference number");
+    let stops_the_row = |problem: &&str| stops_the_row(problem);
     let reasons: Vec<&str> = problems.iter().copied().filter(stops_the_row).collect();
     let status = if reasons.is_empty() { "WRITE".to_string() } else { format!("HOLD ({})", reasons.join("; ")) };
     // The sheet's date column shows MM-DD-YY.

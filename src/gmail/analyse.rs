@@ -248,7 +248,7 @@ pub fn http_agent() -> ureq::Agent {
     )
 }
 
-fn secret(name: &str) -> Result<String> {
+pub fn secret(name: &str) -> Result<String> {
     std::env::var(name).map_err(|_| format!("{name} is not set (put it in .env)").into())
 }
 
@@ -378,11 +378,15 @@ fn fill(
     filled
 }
 
+/// Whether the entry form carries this attachment: every one except pictures placed inside the body (logos).
+pub fn carried(file: &Attachment) -> bool {
+    !(file.is_inline && file.content_type.as_deref().is_some_and(|kind| kind.starts_with("image/")))
+}
+
 /// The files the entry form carries with a row: the mail itself under the name Gmail gives its PDF print,
 /// then every attachment except pictures placed inside the body.
 fn form_files<'a>(mail: &Pending, attachments: impl Iterator<Item = &'a Attachment>) -> Value {
-    let inside_body = |file: &&Attachment| file.is_inline && file.content_type.as_deref().is_some_and(|kind| kind.starts_with("image/"));
-    let named = attachments.filter(|file| !inside_body(file)).filter_map(|file| file.filename.clone());
+    let named = attachments.filter(|file| carried(file)).filter_map(|file| file.filename.clone());
     std::iter::once(crate::gmail::sheet::print_name(mail.subject.as_deref().unwrap_or(""))).chain(named).collect::<Vec<_>>().into()
 }
 
@@ -393,7 +397,8 @@ fn usage_of(tokens: &[f64; 4], calls: usize) -> Value {
     usage.into()
 }
 
-/// Works out the register row of every waiting mail and returns how many were done. Nothing is written to Smartsheet.
+/// Works out the register row of every waiting mail and returns how many were done. With `[smartsheet] write` a WRITE
+/// row is put in line for the write step (write.rs); this step itself writes nothing to Smartsheet.
 /// `llm` is asked for the fields the rules did not find; without it such a row is marked for a person.
 /// `own` are the mail domains of our own people, `mailboxes` the mailboxes whose mails are sales enquiries.
 pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes: &[String], db: &mut postgres::Client) -> Result<usize> {
@@ -437,9 +442,13 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
                 } else {
                     log_no_row(&mail);
                 }
+                let write = sheet.write && category.is_some() && crate::gmail::sheet::writable(&row);
                 let row = category.is_some().then(|| row.to_string());
                 let category = category.unwrap_or("other".into());
                 db::save_analysis(db, mail.id, &category, &json!({"category": category}).to_string(), &[], row.as_deref(), None)?;
+                if write {
+                    db::queue_write(db, mail.id)?;
+                }
                 done += 1;
                 continue;
             }
@@ -559,7 +568,11 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
         answer["category"] = category.as_str().into();
         answer["by"] = by.into();
         db::save_analysis(db, mail.id, &category, &answer.to_string(), &filled.not_read, Some(&row.to_string()), usage)?;
-        // Dry run: what would go into the two sheets, in their own column format. Nothing is written to Smartsheet.
+        // A WRITE row goes in line for the write step, which runs after this one in the same cycle.
+        if sheet.write && crate::gmail::sheet::writable(&row) {
+            db::queue_write(db, mail.id)?;
+        }
+        // What goes into the two sheets, in their own column format.
         crate::gmail::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
         done += 1;
     }
@@ -843,6 +856,8 @@ mod tests {
             enquiry_sheet: 1,
             types: [("laser_tender".to_string(), "Laser Tender".to_string())].into(),
             gem_sender: None,
+            item_sheet: None,
+            write: false,
         };
         assert_eq!(category(&sheet, "Laser Tender").as_deref(), Some("laser_tender"));
         // A type the settings do not list gets no row.

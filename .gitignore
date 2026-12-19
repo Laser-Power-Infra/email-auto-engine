@@ -5,3 +5,8 @@ config.toml
 compare.csv
 compare-opus.csv
 .env.production
+
+# Pictures of mail bodies taken out of the database to look at: customer mail text, never committed.
+pictures/
+credentials.json
+token.json

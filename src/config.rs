@@ -11,6 +11,34 @@ pub struct Config {
     pub analysis: Option<Analysis>,
     /// With this block the Laser Power step sends the listed sent mails to a POST API. Without it the Sent folder is not read.
     pub laserpower: Option<Laserpower>,
+    /// The messaging queue of the notification service. A category's `whatsapp` part puts its messages there.
+    pub whatsapp: Option<Whatsapp>,
+    /// With this block every file of a saved mail goes to Google Drive and the database keeps its link, not the file.
+    pub drive: Option<Drive>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Drive {
+    /// The folder's id, as `--drive-setup` prints it.
+    pub folder: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Whatsapp {
+    /// Name of the .env line that holds the queue's address (amqps://user:password@host/vhost).
+    pub queue_url_env: String,
+}
+
+/// Where the WhatsApp message about a new mail of a category goes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhatsappTo {
+    /// Which number sends it, by the notification service's names: "puja" or "reminder_engine".
+    pub sender: String,
+    /// A group id like 1203...@g.us, or a phone number with country code, digits only.
+    pub to: String,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +74,8 @@ pub struct Category {
     /// auction notices are about transport).
     #[serde(default)]
     pub not_from: Vec<String>,
+    /// With this part every newly saved mail of the category is told on WhatsApp, once.
+    pub whatsapp: Option<WhatsappTo>,
 }
 
 /// The mailboxes of one flow.
@@ -90,6 +120,11 @@ pub struct Smartsheet {
     pub types: std::collections::BTreeMap<String, String>,
     /// The address the "Create the docket" tender mails come from. Such a mail gets its row without an item list.
     pub gem_sender: Option<String>,
+    /// The item list sheet ("SALES ENQUIRY ITEM LIST ERP 11"); its rows link to the register by DOCKET NO.
+    pub item_sheet: Option<u64>,
+    /// true: every new WRITE row goes into the two sheets with its files. false (also without the line): dry run.
+    #[serde(default)]
+    pub write: bool,
 }
 
 #[derive(Deserialize)]
@@ -172,13 +207,29 @@ fn from_text(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
                 }
             }
             Flow::Laserpower => {
-                // The start date is asked for on purpose: this folder can hold years of mail.
-                if mb.sent_to.is_empty() || mb.since.is_none() {
-                    return Err(format!("{}: flow \"laserpower\" needs a sent_to list and a since date", mb.address).into());
+                // The start date is asked for on purpose: these folders can hold years of mail.
+                // One mailbox may only send its sent mails, another may only save its Inbox categories.
+                if mb.sent_to.is_empty() && mb.categories.is_empty() {
+                    return Err(format!("{}: flow \"laserpower\" needs a sent_to list or categories", mb.address).into());
                 }
                 for c in &mb.categories {
                     // A word without a letter or digit would fit every subject.
                     let no_words = c.words.is_empty() || c.words.iter().any(|w| !w.chars().any(char::is_alphanumeric));
+                    if let Some(w) = &c.whatsapp {
+                        // The notification service drops a message with another sender or receiver form, without a word to us.
+                        let digits = |s: &str| !s.is_empty() && s.chars().all(|ch| ch.is_ascii_digit());
+                        let to_ok = w.to.strip_suffix("@g.us").map_or(digits(&w.to) && (8..=15).contains(&w.to.len()), digits);
+                        if !["puja", "reminder_engine"].contains(&w.sender.as_str()) || !to_ok {
+                            return Err(format!(
+                                "{}: category {:?}: whatsapp needs sender \"puja\" or \"reminder_engine\", and `to` as a group id (1203...@g.us) or a phone number in digits",
+                                mb.address, c.name
+                            )
+                            .into());
+                        }
+                        if cfg.whatsapp.is_none() {
+                            return Err(format!("{}: category {:?} has a whatsapp part, but there is no [whatsapp] block with the queue", mb.address, c.name).into());
+                        }
+                    }
                     // An empty text is in every address: it would leave out every mail.
                     if c.not_from.iter().any(|text| text.trim().is_empty()) {
                         return Err(format!("{}: category {:?} has an empty not_from entry", mb.address, c.name).into());
@@ -209,6 +260,9 @@ fn from_text(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
     if cfg.laserpower.as_ref().is_some_and(|lp| !lp.post_url.starts_with("http://") && !lp.post_url.starts_with("https://")) {
         return Err("[laserpower] post_url must start with http:// or https://".into());
     }
+    if cfg.smartsheet.as_ref().is_some_and(|s| s.write && s.item_sheet.is_none()) {
+        return Err("[smartsheet] write = true needs item_sheet, the id of the item list sheet".into());
+    }
     // The LLM is only asked for the item list of a register row.
     if cfg.analysis.is_some() && cfg.smartsheet.is_none() {
         return Err("[analysis] needs a [smartsheet] block".into());
@@ -229,27 +283,47 @@ mod tests {
         // The first mailbox has no `flow` line, so it is a sales mailbox; the second is not, and its mails stay out of that step.
         assert_eq!(cfg.mailbox[1].flow, super::Flow::Laserpower);
         assert_eq!(super::gmail_mailboxes(&cfg), ["someone@gmail.com"]);
-        assert_eq!(super::mailboxes(&cfg, super::Flow::Laserpower).map(|mb| mb.sent_to.len()).collect::<Vec<_>>(), [2]);
+        // Two Laser Power mailboxes: one sends its sent mails, the other only saves its Inbox categories.
+        assert_eq!(super::mailboxes(&cfg, super::Flow::Laserpower).map(|mb| mb.sent_to.len()).collect::<Vec<_>>(), [2, 0]);
         let text = std::fs::read_to_string("config.example.toml").unwrap();
         let refused = |changed: String| super::from_text(&changed).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(!refused(text.replace("\"laserpower\"", "\"sales\"")).is_empty());
-        // A Laser Power mailbox without its start date or its list, and a sales mailbox with such a list, are refused.
-        assert!(refused(text.replace("since         = \"2026-12-15\"", "")).contains("needs a sent_to list and a since date"));
+        // A Laser Power mailbox without its list, and a sales mailbox with such a list, are refused. `since` is optional.
+        assert!(cfg.mailbox[1].since.is_none() && cfg.mailbox[2].since.is_none());
+        assert!(refused(text.replace("    { name = \"tender_clarification\", words = [\"Clarification\", \"Required document\"] },", "")).contains("a sent_to list or categories"));
         assert!(refused(text.replace("flow          = \"laserpower\"", "senders = [\"a@b.com\"]")).contains("are only for"));
-        // Its Inbox categories, in the order written. One named like the sent mails, or with a word that fits everything, is refused.
-        let names = |cfg: &super::Config| cfg.mailbox[1].categories.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(&cfg), ["reverse_auction", "tender_clarification"]);
+        // Each mailbox has its own Inbox categories. One named like the sent mails, or with a word that fits everything, is refused.
+        let names = |mailbox: usize| cfg.mailbox[mailbox].categories.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!((names(1), names(2)), (vec!["reverse_auction".to_string()], vec!["tender_clarification".to_string()]));
         assert!(refused(text.replace("\"reverse_auction\"", "\"send_armouring\"")).contains("needs a name"));
         assert!(refused(text.replace("\"Required document\"", "\"-\"")).contains("needs a name"));
         // The senders a category leaves out; an empty one would leave out every mail.
         assert_eq!(cfg.mailbox[1].categories[0].not_from, ["superprocure"]);
         assert!(refused(text.replace("\"superprocure\"", "\" \"")).contains("empty not_from"));
+        // The WhatsApp message of a category: who sends it and where it goes. Only the first mailbox's category has one.
+        let whatsapp = cfg.mailbox[1].categories[0].whatsapp.as_ref().unwrap();
+        assert_eq!((whatsapp.sender.as_str(), whatsapp.to.as_str()), ("puja", "120363000000000000@g.us"));
+        assert!(cfg.mailbox[2].categories[0].whatsapp.is_none());
+        assert_eq!(cfg.whatsapp.as_ref().unwrap().queue_url_env, "AMQP_URL");
+        // A sender or receiver the notification service would drop, and a category without the queue block, are refused.
+        assert!(refused(text.replace("sender = \"puja\"", "sender = \"boss\"")).contains("whatsapp needs sender"));
+        assert!(refused(text.replace("120363000000000000@g.us", "the tender group")).contains("whatsapp needs sender"));
+        assert!(refused(text.replace("[whatsapp]", "# [whatsapp]").replace("queue_url_env", "# queue_url_env")).contains("no [whatsapp] block"));
         // The POST API is switched off in the example; its block must load once the marks are taken away, and needs a web address.
         assert!(cfg.laserpower.is_none());
         let on = text.replace("# [laserpower]", "[laserpower]").replace("# post_url", "post_url").replace("# api_key_env    = \"LASERPOWER", "api_key_env    = \"LASERPOWER");
         assert_eq!(super::from_text(&on).unwrap().laserpower.unwrap().api_key_env, "LASERPOWER_POST_KEY");
         assert!(refused(on.replace("\"https://", "\"ftp://")).contains("post_url must start with"));
         assert_eq!(cfg.smartsheet.unwrap().types["laser_tender"], "Laser Tender");
+        // Writing is off in the example; switched on it needs the item list sheet.
+        let write = text.replace("# write      = true", "write      = true");
+        assert!(refused(write.clone()).contains("needs item_sheet"));
+        let on = super::from_text(&write.replace("# item_sheet = ", "item_sheet = ")).unwrap().smartsheet.unwrap();
+        assert_eq!((on.write, on.item_sheet), (true, Some(1234567890123457)));
+        // Drive is off in the example; its block loads once the marks are taken away.
+        assert!(cfg.drive.is_none());
+        let drive = super::from_text(&text.replace("# [drive]\n# folder", "[drive]\nfolder")).unwrap().drive.unwrap();
+        assert_eq!(drive.folder, "1AbCdEfGhIjKlMnOpQrStUvWxYz012345");
         // The LLM is switched off in the example; its block must still load once the marks are taken away.
         assert!(cfg.analysis.is_none());
         let (before, block) = text.split_once("# [analysis]").unwrap();
