@@ -25,10 +25,6 @@ const PER_CYCLE: usize = 25;
 /// Google blocks an account's IMAP for about a day after 2,500 MB of downloads in a day. Stay well under it:
 /// the mailbox's owner may use the same allowance with a mail program.
 const MAX_BYTES_PER_DAY: i64 = 1_500_000_000;
-/// "Wait" answers from the API before a mail is set aside for a person. It rests 30 minutes after each (db::relay_done).
-// shortcut: a mail's size counts once, though each wait downloads it again (at most 10 times); count each download
-// if large mails that the API keeps refusing ever come near the daily limit
-const MAX_WAITS: i32 = 10;
 /// The category the sent mails are saved under.
 pub const SENT_CATEGORY: &str = "send_armouring";
 
@@ -198,10 +194,8 @@ fn payload(mailbox: &str, folder: &str, gmail_thread: Option<&str>, mail: &Parse
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Sent,
-    /// The API will not take this mail (bad or too large); asking again would give the same answer.
-    Refused(String),
-    /// The key, the address, the network or the service is the problem: every mail waits for the next cycle.
-    Wait(String),
+    /// Send and forget: any other answer, or none, is noted with the mail and it is not tried again.
+    NotSent(String),
 }
 
 /// What the API's answer means for the mail.
@@ -209,15 +203,14 @@ fn outcome(status: u16, body: &str) -> Outcome {
     let said: String = body.chars().take(200).collect();
     match status {
         200..=299 => Outcome::Sent,
-        400 | 413 | 422 => Outcome::Refused(format!("the API refused it ({status}): {said}")),
-        _ => Outcome::Wait(format!("the API answered {status}: {said}")),
+        _ => Outcome::NotSent(format!("the API answered {status}: {said}")),
     }
 }
 
 fn post(agent: &ureq::Agent, cfg: &Laserpower, key: &str, body: &Value) -> Outcome {
     match agent.post(&cfg.post_url).header("x-api-key", key).send_json(body) {
         Ok(mut response) => outcome(response.status().as_u16(), &response.body_mut().read_to_string().unwrap_or_default()),
-        Err(e) => Outcome::Wait(format!("the API could not be reached: {e}")),
+        Err(e) => Outcome::NotSent(format!("the API could not be reached: {e}")),
     }
 }
 
@@ -338,18 +331,9 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
                 line("sent to the API");
                 sent += 1;
             }
-            Outcome::Refused(why) => {
+            Outcome::NotSent(why) => {
                 db::relay_note(db, &at, uid, raw.len(), Some(&why), mail.message_id.as_deref(), mail.subject.as_deref())?;
                 line(&format!("not sent and not tried again, {why}"));
-            }
-            Outcome::Wait(why) => {
-                let waits = db::relay_note(db, &at, uid, raw.len(), None, mail.message_id.as_deref(), mail.subject.as_deref())?;
-                if waits < MAX_WAITS {
-                    return Err(format!("{sent} mail(s) sent to the API, the rest wait: {why} (mail number {uid}: wait {waits} of {MAX_WAITS}, tried again in 30 minutes)").into());
-                }
-                let why = format!("the API answered \"wait\" {waits} times, the last: {why}");
-                db::relay_note(db, &at, uid, raw.len(), Some(&why), mail.message_id.as_deref(), mail.subject.as_deref())?;
-                line(&format!("not sent and not tried again, it needs a person: {why}"));
             }
         }
     }
@@ -427,15 +411,11 @@ mod tests {
     fn what_the_api_answer_means() {
         assert_eq!(outcome(200, ""), Outcome::Sent);
         assert_eq!(outcome(201, "{\"ok\":true}"), Outcome::Sent);
-        // This mail is the problem: it is noted and not tried again.
-        for status in [400, 413, 422] {
-            assert!(matches!(outcome(status, "too large"), Outcome::Refused(why) if why.contains("too large") && why.contains(&status.to_string())));
-        }
-        // The key, the address or the service is the problem: the mail waits.
-        for status in [401, 403, 404, 429, 500, 502, 503] {
-            assert!(matches!(outcome(status, "down"), Outcome::Wait(_)), "{status}");
+        // Send and forget: any other answer is noted, with what the API said, and the mail is not tried again.
+        for status in [400, 401, 404, 413, 429, 500, 503] {
+            assert!(matches!(outcome(status, "too large"), Outcome::NotSent(why) if why.contains("too large") && why.contains(&status.to_string())), "{status}");
         }
         // A long error page does not flood the log.
-        assert!(matches!(outcome(500, &"x".repeat(5000)), Outcome::Wait(why) if why.len() < 300));
+        assert!(matches!(outcome(500, &"x".repeat(5000)), Outcome::NotSent(why) if why.len() < 300));
     }
 }

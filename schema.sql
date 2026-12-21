@@ -82,5 +82,3 @@ CREATE TABLE IF NOT EXISTS relayed (
     at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (mailbox, folder, uidvalidity, uid)
 );
--- How many times the API answered "wait" for this mail; it rests 30 minutes after each, and is set aside after 10.
-ALTER TABLE relayed ADD COLUMN IF NOT EXISTS waits INT NOT NULL DEFAULT 0;

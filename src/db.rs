@@ -212,12 +212,10 @@ pub struct SentFolder<'a> {
     pub uidvalidity: u32,
 }
 
-/// The mail numbers the Laser Power step is finished with (sent, refused by the API, or set aside), and those resting
-/// 30 minutes after a "wait" answer from the API, so one mail does not hold up the others.
+/// The mail numbers the Laser Power step is finished with: sent, refused by the API, or set aside.
 pub fn relay_done(db: &mut Client, at: &SentFolder) -> Result<Vec<u32>> {
     let rows = db.query(
-        "SELECT uid FROM relayed WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3
-           AND (result IS NOT NULL OR (waits > 0 AND at > now() - interval '30 minutes'))",
+        "SELECT uid FROM relayed WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3 AND result IS NOT NULL",
         &[&at.mailbox, &at.folder, &i64::from(at.uidvalidity)],
     )?;
     Ok(rows.iter().map(|r| r.get::<_, i64>(0) as u32).collect())
@@ -235,16 +233,15 @@ pub fn relay_try(db: &mut Client, at: &SentFolder, uid: u32) -> Result<()> {
 }
 
 /// Notes how the try ended. `result` None = the API was not ready: the mail still has to be sent and gets its try back.
-/// The mail's size counts once for the daily limit, however often it is tried. Returns how many "wait" answers it has had.
-pub fn relay_note(db: &mut Client, at: &SentFolder, uid: u32, size: usize, result: Option<&str>, message_id: Option<&str>, subject: Option<&str>) -> Result<i32> {
-    let rows = db.query(
+/// The downloaded bytes are counted either way, for the daily limit.
+pub fn relay_note(db: &mut Client, at: &SentFolder, uid: u32, size: usize, result: Option<&str>, message_id: Option<&str>, subject: Option<&str>) -> Result<()> {
+    db.execute(
         "UPDATE relayed SET result = $5, tries = tries - CASE WHEN $5::text IS NULL THEN 1 ELSE 0 END,
-                waits = waits + CASE WHEN $5::text IS NULL THEN 1 ELSE 0 END,
-                size_bytes = greatest(size_bytes, $6), message_id = $7, subject = $8, at = now()
-         WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3 AND uid = $4 RETURNING waits",
+                size_bytes = size_bytes + $6, message_id = $7, subject = $8, at = now()
+         WHERE mailbox = $1 AND folder = $2 AND uidvalidity = $3 AND uid = $4",
         &[&at.mailbox, &at.folder, &i64::from(at.uidvalidity), &i64::from(uid), &result, &(size as i64), &message_id, &subject],
     )?;
-    Ok(rows.first().map_or(0, |r| r.get(0)))
+    Ok(())
 }
 
 /// Sets aside the mails the step already failed on 3 times without a result. Returns their numbers, each only once.
@@ -541,26 +538,12 @@ mod tests {
         // Refused by the API: done, with the reason.
         relay_try(&mut db, &at, 12).unwrap();
         relay_note(&mut db, &at, 12, 200, Some("the API refused it (413)"), None, None).unwrap();
-        // The waiting mail rests 30 minutes, so it is left out like the done ones.
-        let mut done = relay_done(&mut db, &at).unwrap();
-        done.sort();
-        assert_eq!(done, [10, 11, 12]);
-        assert_eq!(relay_bytes_last_day(&mut db, "test-relay@local").unwrap(), 1700);
-        let waiting = db.query_one("SELECT tries, result FROM relayed WHERE mailbox = 'test-relay@local' AND uid = 11", &[]).unwrap();
-        assert_eq!((waiting.get::<_, i32>(0), waiting.get::<_, Option<String>>(1)), (0, None));
-        // After 30 minutes it is tried again; its bytes count once however often it waits, and the waits are counted.
-        let rested = "UPDATE relayed SET at = now() - interval '31 minutes' WHERE mailbox = 'test-relay@local' AND uid = 11";
-        db.batch_execute(rested).unwrap();
         let mut done = relay_done(&mut db, &at).unwrap();
         done.sort();
         assert_eq!(done, [10, 12]);
-        for wait in 2..=10 {
-            relay_try(&mut db, &at, 11).unwrap();
-            assert_eq!(relay_note(&mut db, &at, 11, 500, None, Some("m11@x"), Some("Second")).unwrap(), wait);
-        }
         assert_eq!(relay_bytes_last_day(&mut db, "test-relay@local").unwrap(), 1700);
-        // A wait never uses up the tries kept for a mail that kills the program.
-        assert!(relay_give_up(&mut db, &at).unwrap().is_empty());
+        let waiting = db.query_one("SELECT tries, result FROM relayed WHERE mailbox = 'test-relay@local' AND uid = 11", &[]).unwrap();
+        assert_eq!((waiting.get::<_, i32>(0), waiting.get::<_, Option<String>>(1)), (0, None));
         // The folder renumbered by the server is a new folder: nothing is done in it.
         assert!(relay_done(&mut db, &SentFolder { uidvalidity: 8, ..at }).unwrap().is_empty());
 
