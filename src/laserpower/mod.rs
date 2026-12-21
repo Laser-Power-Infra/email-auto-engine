@@ -25,6 +25,10 @@ const PER_CYCLE: usize = 25;
 /// Google blocks an account's IMAP for about a day after 2,500 MB of downloads in a day. Stay well under it:
 /// the mailbox's owner may use the same allowance with a mail program.
 const MAX_BYTES_PER_DAY: i64 = 1_500_000_000;
+/// "Wait" answers from the API before a mail is set aside for a person. It rests 30 minutes after each (db::relay_done).
+// shortcut: a mail's size counts once, though each wait downloads it again (at most 10 times); count each download
+// if large mails that the API keeps refusing ever come near the daily limit
+const MAX_WAITS: i32 = 10;
 /// The category the sent mails are saved under.
 pub const SENT_CATEGORY: &str = "send_armouring";
 
@@ -339,8 +343,13 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
                 line(&format!("not sent and not tried again, {why}"));
             }
             Outcome::Wait(why) => {
-                db::relay_note(db, &at, uid, raw.len(), None, mail.message_id.as_deref(), mail.subject.as_deref())?;
-                return Err(format!("{sent} mail(s) sent to the API, the rest wait: {why}").into());
+                let waits = db::relay_note(db, &at, uid, raw.len(), None, mail.message_id.as_deref(), mail.subject.as_deref())?;
+                if waits < MAX_WAITS {
+                    return Err(format!("{sent} mail(s) sent to the API, the rest wait: {why} (mail number {uid}: wait {waits} of {MAX_WAITS}, tried again in 30 minutes)").into());
+                }
+                let why = format!("the API answered \"wait\" {waits} times, the last: {why}");
+                db::relay_note(db, &at, uid, raw.len(), Some(&why), mail.message_id.as_deref(), mail.subject.as_deref())?;
+                line(&format!("not sent and not tried again, it needs a person: {why}"));
             }
         }
     }

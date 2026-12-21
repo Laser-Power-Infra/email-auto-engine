@@ -351,7 +351,7 @@ SELECT sent_at, category, sender, subject FROM emails WHERE status = 'saved' ORD
 | Answer | Meaning | What happens |
 |---|---|---|
 | 400, 413, 422 | The API will not take this mail | Noted with the reason, named in the log, not tried again |
-| anything else, or no answer | Wrong key, wrong address, API down | Nothing is noted; the mail waits and is tried again next cycle |
+| anything else, or no answer | Wrong key, wrong address, API down | The wait is counted (`waits`); the mail rests 30 minutes, then is tried again. After 10 waits it is set aside with the API's last answer and named in the log ("it needs a person") |
 
 A mail that makes the engine crash is tried 3 times, then set aside and named in the log.
 
@@ -362,7 +362,7 @@ SELECT uid, subject, result, at FROM relayed ORDER BY at DESC;   -- the notes
 DELETE FROM relayed WHERE uid = 12345;                           -- send this one again
 ```
 
-Google blocks an account's IMAP for about a day after 2,500 MB of downloads in a day. The engine stops for the day at 1,500 MB per mailbox. With a recent `since` date this is never reached; it matters only when `since` is set years back.
+Google blocks an account's IMAP for about a day after 2,500 MB of downloads in a day. The engine stops for the day at 1,500 MB per mailbox; each mail's size counts once, however often it is tried. With a recent `since` date this is never reached; it matters only when `since` is set years back.
 
 ## 10. Files on Google Drive
 
