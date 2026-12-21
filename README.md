@@ -485,13 +485,11 @@ flowchart TD
     X --> Z
 ```
 
-Each check prints one line per folder with the time, and one line per mail with the reason:
+The log holds only what was done: a saved mail, a mail sent to the API, a WhatsApp message, a register row, and errors. A check that saves nothing prints nothing; mails from senders off the list, or already saved, are not logged.
 
 ```
-[12-15 10:35] laserentry.one@gmail.com [Gmail]/Trash: no mail arrived since the last check (newest saved mail: 12-14 18:10)
-[12-15 10:53] laserentry.one@gmail.com [Gmail]/Trash: 2 mail(s) arrived since the last check, 1 saved
-    12-15 10:51  saved: sales.person@example.com | Fwd: Enquiry of cable
-    12-15 10:52  not saved, the sender is not on the `senders` list: news@example.com | Weekly offers
+[12-15 10:53] laserentry.one@gmail.com [Gmail]/Trash: 1 mail(s) saved
+    12-15 10:51  saved as mail 317: sales.person@example.com | Fwd: Enquiry of cable
 ```
 
 The times are on the India clock. A mail's time is when it reached the mailbox.

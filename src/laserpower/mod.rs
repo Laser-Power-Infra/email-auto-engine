@@ -77,9 +77,6 @@ fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) 
     }
     let uids: BTreeSet<u32> = picked.iter().map(|(uid, _)| *uid).collect();
     let threads = if !uids.is_empty() && fetch::has_gmail_ids(session)? { fetch::fetch_gmail_thread_ids(mb, FOLDER, &uids)? } else { Default::default() };
-    if !new.is_empty() {
-        println!("[{}] {} {FOLDER}: {} mail(s) arrived since the last check, {} with a category", fetch::now(), mb.address, new.len(), picked.len());
-    }
     let mut saved = 0;
     // shortcut: these downloads are not counted for the daily limit of the Sent step; a few mails a day fit a category,
     // count them if the word lists ever get wide
@@ -90,11 +87,13 @@ fn inbox(session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) 
             continue;
         };
         mail.thread_id = threads.get(&uid).cloned().or(mail.thread_id);
-        let new = db::save(db, &mb.address, FOLDER, &mail, raw, Some(name))?;
-        let what = new.as_ref().map_or("not saved, it is already in the database".to_string(), |new| format!("saved as mail {}", new.id));
-        println!("    {}  {what}, {name}: {} | {}", when(&mail), mail.sender, mail.subject.as_deref().unwrap_or("(no subject)"));
-        if let Some(new) = new {
+        // Already in the database: nothing done, nothing logged. The folder's line comes with its first saved mail.
+        if let Some(new) = db::save(db, &mb.address, FOLDER, &mail, raw, Some(name))? {
+            if saved == 0 {
+                println!("[{}] {} {FOLDER}: mail(s) saved", fetch::now(), mb.address);
+            }
             saved += 1;
+            println!("    {}  saved as mail {}, {name}: {} | {}", when(&mail), new.id, mail.sender, mail.subject.as_deref().unwrap_or("(no subject)"));
             new.files.iter().for_each(|file| println!("        {file}"));
         }
     }
@@ -290,13 +289,20 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
     if todo.is_empty() {
         return Ok(0);
     }
-    println!("[{}] {} {folder}: {} mail(s) to send to the API", fetch::now(), mb.address, todo.len());
+    // The folder's line comes with the first line about a mail, so a cycle that does nothing prints nothing.
+    let mut heading = Some(format!("[{}] {} {folder}: mail(s) to the API", fetch::now(), mb.address));
+    let mut say = |text: String| {
+        if let Some(heading) = heading.take() {
+            println!("{heading}");
+        }
+        println!("{text}");
+    };
     let threads = if fetch::has_gmail_ids(session)? { fetch::fetch_gmail_thread_ids(mb, &folder, &todo.iter().copied().collect())? } else { Default::default() };
     let agent = http_agent();
     let mut sent = 0;
     for uid in todo {
         if db::relay_bytes_last_day(db, &mb.address)? >= MAX_BYTES_PER_DAY {
-            println!("    the rest wait: {} MB were downloaded in the last 24 hours, the limit that keeps the mailbox clear of Google's block", MAX_BYTES_PER_DAY / 1_000_000);
+            say(format!("    the rest wait: {} MB were downloaded in the last 24 hours, the limit that keeps the mailbox clear of Google's block", MAX_BYTES_PER_DAY / 1_000_000));
             break;
         }
         // Counted before the mail is read, so a mail that kills the program is set aside after three tries.
@@ -306,7 +312,7 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
         let raw = fetched.iter().find_map(|f| f.body()).unwrap_or_default();
         let Some(mut mail) = fetch::parse(raw) else {
             db::relay_note(db, &at, uid, raw.len(), Some("could not be read as a mail"), None, None)?;
-            println!("    mail number {uid}: could not be read as a mail, not sent");
+            say(format!("    mail number {uid}: could not be read as a mail, not sent"));
             continue;
         };
         // The server's search matches loosely, so check the real addresses here.
@@ -318,22 +324,22 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
         mail.thread_id = threads.get(&uid).cloned().or(mail.thread_id);
         // Kept in the database before the sending, so it is there whatever the API answers. Never saved twice.
         if let Some(new) = db::save(db, &mb.address, &folder, &mail, raw, Some(SENT_CATEGORY))? {
-            println!("    {}  saved as mail {}, {SENT_CATEGORY} | {}", when(&mail), new.id, mail.subject.as_deref().unwrap_or("(no subject)"));
-            new.files.iter().for_each(|file| println!("        {file}"));
+            say(format!("    {}  saved as mail {}, {SENT_CATEGORY} | {}", when(&mail), new.id, mail.subject.as_deref().unwrap_or("(no subject)")));
+            new.files.iter().for_each(|file| say(format!("        {file}")));
         }
-        let line = |what: &str| println!("    {}  {what} | {}", when(&mail), mail.subject.as_deref().unwrap_or("(no subject)"));
+        let line = |what: &str| format!("    {}  {what} | {}", when(&mail), mail.subject.as_deref().unwrap_or("(no subject)"));
         let body = payload(&mb.address, &folder, threads.get(&uid).map(String::as_str), &mail);
         match post(&agent, cfg, &key, &body) {
             Outcome::Sent => {
                 // shortcut: if this note cannot be saved the mail is sent again next cycle, so the API must take
                 // the same message_id twice; note before sending if the API ever cannot
                 db::relay_note(db, &at, uid, raw.len(), Some("sent"), mail.message_id.as_deref(), mail.subject.as_deref())?;
-                line("sent to the API");
+                say(line("sent to the API"));
                 sent += 1;
             }
             Outcome::NotSent(why) => {
                 db::relay_note(db, &at, uid, raw.len(), Some(&why), mail.message_id.as_deref(), mail.subject.as_deref())?;
-                line(&format!("not sent and not tried again, {why}"));
+                say(line(&format!("not sent and not tried again, {why}")));
             }
         }
     }

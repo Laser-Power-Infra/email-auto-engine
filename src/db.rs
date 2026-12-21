@@ -173,12 +173,6 @@ pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[
     Ok(Some(Saved { id: email_id, files: lines }))
 }
 
-/// When the newest saved mail of this mailbox was sent, on the office clock ("MM-DD HH:MM"). None when nothing is saved yet.
-pub fn newest_saved(db: &mut Client, mailbox: &str) -> Result<Option<String>> {
-    let row = db.query_one("SELECT to_char(max(sent_at) AT TIME ZONE 'Asia/Kolkata', 'MM-DD HH24:MI') FROM emails WHERE mailbox = $1", &[&mailbox])?;
-    Ok(row.get(0))
-}
-
 /// A saved mail whose WhatsApp message still has to go.
 pub struct ToTell {
     pub id: i64,

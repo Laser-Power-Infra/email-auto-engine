@@ -230,13 +230,10 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
     let since = search_since(mb, unix_now());
     // "n:*" always returns the newest mail, even one older than n.
     let mut after_mark = |query: String| session.uid_search(query).map(|found| found.into_iter().filter(|uid| *uid > last).collect::<Vec<_>>());
-    // Every mail that arrived, from any sender: the log names the ones that are not saved.
-    let mut arrived: BTreeSet<u32> = after_mark(format!("UID {}:*{since}", last + 1))?.into_iter().collect();
     let mut uids = BTreeSet::new();
     for sender in &mb.senders {
         uids.extend(after_mark(format!("UID {}:* FROM \"{}\"{since}", last + 1, sender.trim_start_matches('@')))?);
     }
-    arrived.extend(&uids);
 
     let thread_ids = if gmail && !uids.is_empty() { fetch_gmail_thread_ids(mb, folder, &uids)? } else { HashMap::new() };
     let mut lines = Vec::new();
@@ -248,16 +245,15 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
             // The server search matches loosely, so check the real From address here.
             Some(mut mail) if sender_allowed(&mail.sender, &mb.senders) => {
                 mail.thread_id = thread_ids.get(uid).cloned().or(mail.thread_id);
-                match db::save(db, &mb.address, folder, &mail, raw, None)? {
-                    Some(new) => {
-                        saved += 1;
-                        lines.push(log_line(at, &format!("saved as mail {}", new.id), &mail));
-                        lines.extend(new.files.iter().map(|file| format!("        {file}")));
-                    }
-                    None => lines.push(log_line(at, "not saved, it is already in the database", &mail)),
+                // Already in the database: nothing done, nothing logged.
+                if let Some(new) = db::save(db, &mb.address, folder, &mail, raw, None)? {
+                    saved += 1;
+                    lines.push(log_line(at, &format!("saved as mail {}", new.id), &mail));
+                    lines.extend(new.files.iter().map(|file| format!("        {file}")));
                 }
             }
-            Some(mail) => lines.push(log_line(at, NOT_LISTED, &mail)),
+            // From a sender not on the list: not saved, not logged.
+            Some(_) => {}
             None => eprintln!("{} {folder} mail {uid}: could not be read, skipped", mb.address),
         }
     }
@@ -267,32 +263,14 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
     let newest = info.uid_next.map_or(uids.last().copied().unwrap_or(last), |next| next - 1);
     db::set_last_uid(db, &mb.address, folder, validity, newest.max(last))?;
 
-    // The log: what arrived and, for every mail, why it was saved or not.
-    if arrived.is_empty() {
-        let newest = db::newest_saved(db, &mb.address)?.map_or(String::from("no mail is saved yet"), |at| format!("newest saved mail: {at}"));
-        println!("[{}] {} {folder}: no mail arrived since the last check ({newest})", now(), mb.address);
-        return Ok(0);
-    }
-    println!("[{}] {} {folder}: {} mail(s) arrived since the last check, {saved} saved", now(), mb.address, arrived.len());
-    lines.iter().for_each(|line| println!("{line}"));
-    // The rest came from other senders. Only their headers are read, after the mark is saved, so the log can never hold up a mail.
-    let others: Vec<u32> = arrived.difference(&uids).copied().collect();
-    for uid in others.iter().take(OTHERS_SHOWN) {
-        let fetched = session.uid_fetch(uid.to_string(), "(UID INTERNALDATE BODY.PEEK[HEADER])")?;
-        if let Some((mail, at)) = fetched.iter().find_map(|f| Some((parse(f.header()?)?, arrival(f)))) {
-            println!("{}", log_line(at, NOT_LISTED, &mail));
-        }
-    }
-    if others.len() > OTHERS_SHOWN {
-        println!("    and {} more, {NOT_LISTED}", others.len() - OTHERS_SHOWN);
+    // The log holds only what was done: a folder with no saved mail prints nothing.
+    if saved > 0 {
+        println!("[{}] {} {folder}: {saved} mail(s) saved", now(), mb.address);
+        lines.iter().for_each(|line| println!("{line}"));
     }
     Ok(saved)
 }
-
-const NOT_LISTED: &str = "not saved, the sender is not on the `senders` list";
 /// A first run with a `since` date meets every old mail of the folder; the log names only this many of the unlisted ones.
-const OTHERS_SHOWN: usize = 10;
-
 /// When the mail reached the mailbox, as seconds since 1970.
 fn arrival(fetch: &imap::types::Fetch) -> Option<i64> {
     fetch.internal_date().map(|at| at.timestamp())
@@ -366,7 +344,7 @@ mod tests {
         // Past midnight in the office while it is still the day before in UTC.
         assert_eq!(clock(1796878800 + 14 * 3600), "12-11 00:30");
         let mail = parse(b"From: a@b.com\r\nSubject: Price list\r\n\r\n").unwrap();
-        assert_eq!(log_line(Some(1796878800), NOT_LISTED, &mail), "    12-10 10:30  not saved, the sender is not on the `senders` list: a@b.com | Price list");
+        assert_eq!(log_line(Some(1796878800), "saved as mail 7", &mail), "    12-10 10:30  saved as mail 7: a@b.com | Price list");
     }
 
     #[test]
