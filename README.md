@@ -175,6 +175,8 @@ For each mail (`src/gmail/write.rs`):
 2. **Item rows** in the item list, under that Docket No: DOCKET NO., PARTY ITEM NAME, QTY, Unit. Only the items with a clear quantity and unit go in; an unclear one is left out, and the row shows it in the log.
 3. **Files** on the register row: the mail's print `Gmail - <subject>.pdf` (made by the engine in Gmail's print layout, text only), then the mail's own files, without the pictures inside the body. A dash or quote in a file name is made plain (`–` becomes `-`).
 
+4. **Utility, STATE, Country** on the item rows, later: the register's "Utility (Marketing Team)" is empty when the row goes in, and marketing fills it afterwards. Twice an hour (every 30 minutes, and once right after a start) the engine looks at the register rows it wrote in the last 30 days; once one has a Utility, it is copied to the docket's item rows, with the STATE and Country people chose most often with that Utility in the item list (TPWODL: Odisha / India, PFCCL: UNIVERSAL / India). Only empty cells are filled; what a person entered stays. A Utility nobody used before gets no STATE or Country. Then the mail is `done`. Log: `[mail 1072] Smartsheet: ENQ-22561-25-26, Utility … / Gujarat / India filled in 2 item row(s)`. An Open Market export gets UNIVERSAL / India, the usual pair; a person changes it to EXPORT and the country.
+
 What is not written:
 
 - A **HOLD** row (no party from the dropdown, no reference number): it waits for a person, as before.
@@ -182,7 +184,7 @@ What is not written:
 - A row whose **Reference No is already in the register**: someone entered it by hand. It is noted `refused` with the Docket No found.
 - Mails analysed **before** `write = true`: they never come through that point again.
 
-Each stage is noted in `emails.write_state` (`waiting`, `submitted` with the form, `row`, `items`, `written`, or `refused`), with `docket_no`, `sheet_row_id` and `write_note`, so a stage that went through is never done twice. If Smartsheet cannot be reached, the mail waits and goes on from where it stopped in the next cycle.
+Each stage is noted in `emails.write_state` (`waiting`, `submitted` with the form, `row`, `items`, `written`, `done`, or `refused`), with `docket_no`, `sheet_row_id` and `write_note`, so a stage that went through is never done twice. If Smartsheet cannot be reached, the mail waits and goes on from where it stopped in the next cycle.
 
 ```sql
 SELECT id, write_state, docket_no, write_note, subject FROM emails WHERE write_state IS NOT NULL ORDER BY id DESC;

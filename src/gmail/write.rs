@@ -4,6 +4,8 @@
 //! form leaves them. Each stage is noted in the database, so a stage that went through is never done twice.
 //! With `[smartsheet] form` the register row, the print and the files go in through the entry form itself (the
 //! browser in form/), for an account the API may not let fill the locked columns; only the item rows use the API.
+//! Later, once marketing fills the register's Utility, it is copied to the docket's item rows with the STATE and
+//! Country people chose before for that Utility (`backfill`).
 
 use crate::config::{Form, Smartsheet};
 use base64::Engine;
@@ -112,9 +114,7 @@ fn item_rows(items: &Value, docket: &str, columns: &[(String, u64)]) -> std::res
 /// The Docket No of a register row already in the sheet with this Reference No (someone entered the mail by hand).
 // shortcut: Smartsheet's search is a few minutes behind, so a row entered by hand just now is not seen
 fn entered_before(agent: &ureq::Agent, token: &str, sheet_id: u64, reference: &str) -> std::result::Result<Option<String>, Fail> {
-    let query: String = reference.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    let found = sheet::get(agent, token, &format!("search/sheets/{sheet_id}?query=%22{query}%22")).map_err(Fail::Wait)?;
-    let ids: Vec<String> = found["results"].as_array().into_iter().flatten().filter(|hit| hit["objectType"] == "row").filter_map(|hit| hit["objectId"].as_u64()).map(|id| id.to_string()).take(50).collect();
+    let ids = search(agent, token, sheet_id, reference)?;
     if ids.is_empty() {
         return Ok(None);
     }
@@ -128,6 +128,114 @@ fn entered_before(agent: &ureq::Agent, token: &str, sheet_id: u64, reference: &s
         }
     }
     Ok(None)
+}
+
+/// The ids of the first 50 rows Smartsheet's search finds with this exact text ("id,id,...").
+fn search(agent: &ureq::Agent, token: &str, sheet_id: u64, text: &str) -> std::result::Result<Vec<String>, Fail> {
+    let query: String = text.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let found = sheet::get(agent, token, &format!("search/sheets/{sheet_id}?query=%22{query}%22")).map_err(Fail::Wait)?;
+    Ok(found["results"].as_array().into_iter().flatten().filter(|hit| hit["objectType"] == "row").filter_map(|hit| hit["objectId"].as_u64()).map(|id| id.to_string()).take(50).collect())
+}
+
+/// A cell's text, one line, or None when empty.
+fn cell_text(row: &Value, column: u64) -> Option<String> {
+    let cell = row["cells"].as_array().into_iter().flatten().find(|c| c["columnId"].as_u64() == Some(column))?;
+    cell["displayValue"].as_str().or(cell["value"].as_str()).map(squash).filter(|text| !text.is_empty())
+}
+
+/// The STATE and Country people chose most often with this Utility in these item rows ([Utility, STATE, Country] ids).
+fn usual_place(rows: &Value, columns: [u64; 3], utility: &str) -> Option<(String, String)> {
+    let mut counts: Vec<((String, String), usize)> = Vec::new();
+    for row in rows["rows"].as_array().into_iter().flatten() {
+        let [u, state, country] = columns.map(|id| cell_text(row, id));
+        if let (Some(u), Some(state), Some(country)) = (u, state, country) {
+            if u.eq_ignore_ascii_case(utility) {
+                match counts.iter_mut().find(|(place, _)| *place == (state.clone(), country.clone())) {
+                    Some((_, n)) => *n += 1,
+                    None => counts.push(((state, country), 1)),
+                }
+            }
+        }
+    }
+    // The first seen wins a tie: max_by_key keeps the last of equals, so compare on the reversed order.
+    counts.into_iter().rev().max_by_key(|(_, n)| *n).map(|(place, _)| place)
+}
+
+/// The Utility check runs twice an hour, not every cycle: marketing fills the Utility hours or days later.
+const BACKFILL_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// When the last check went through; none yet after a start, so the first cycle checks.
+static LAST_BACKFILL: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+fn backfill_due() -> bool {
+    LAST_BACKFILL.lock().map(|last| last.is_none_or(|at| at.elapsed() >= BACKFILL_EVERY)).unwrap_or(true)
+}
+
+/// Copies the register's Utility, once marketing has filled it, to the empty Utility, STATE and Country cells of the
+/// docket's item rows, as people fill them. A mail whose register row has no Utility yet is looked at again at the
+/// next check, for 30 days. Returns how many mails were done.
+// shortcut: Open Market is mostly UNIVERSAL / India; an export (EXPORT / Togo) then gets India until a person changes it
+fn backfill(s: &Sheets, db: &mut postgres::Client) -> std::result::Result<usize, Fail> {
+    let pending = db::to_backfill(db)?;
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    let (agent, token) = (&s.agent, s.token.as_str());
+    let utility_column = column(&s.register, "Utility")?;
+    let ids: Vec<String> = pending.iter().map(|(_, _, row_id, _)| row_id.to_string()).collect();
+    // A row that is gone (deleted by a person) is simply not in the answer.
+    let register = sheet::get(agent, token, &format!("sheets/{}?rowIds={}&columnIds={utility_column}", s.cfg.enquiry_sheet, ids.join(","))).map_err(Fail::Wait)?;
+    let [docket_column, item_utility, state, country] = [column(&s.items, "DOCKET NO.")?, column(&s.items, "Utility")?, column(&s.items, "STATE")?, column(&s.items, "Country")?];
+    let item_columns = format!("{docket_column},{item_utility},{state},{country}");
+    let mut done = 0;
+    for (mail_id, docket, row_id, proposed) in pending {
+        let row = register["rows"].as_array().into_iter().flatten().find(|row| row["id"].as_i64() == Some(row_id));
+        let Some(utility) = row.and_then(|row| cell_text(row, utility_column)) else {
+            continue;
+        };
+        let proposed: Value = serde_json::from_str(&proposed).unwrap_or_default();
+        let had_items = proposed["items"].as_array().into_iter().flatten().any(|item| item["qty"].is_string() && item["unit"].is_string());
+        let found = search(agent, token, s.items_sheet, &docket)?;
+        // Rows of the docket and rows with the same Utility (for STATE and Country), read with the item columns.
+        let read = |ids: Vec<String>| -> std::result::Result<Value, Fail> {
+            if ids.is_empty() {
+                return Ok(json!({"rows": []}));
+            }
+            sheet::get(agent, token, &format!("sheets/{}?rowIds={}&columnIds={item_columns}", s.items_sheet, ids.join(","))).map_err(Fail::Wait)
+        };
+        let rows = read(found)?;
+        let mine: Vec<&Value> = rows["rows"].as_array().into_iter().flatten().filter(|row| cell_text(row, docket_column).as_deref() == Some(docket.as_str())).collect();
+        if mine.is_empty() && had_items {
+            continue; // the search has not caught up with the item rows yet
+        }
+        let place = usual_place(&read(search(agent, token, s.items_sheet, &utility)?)?, [item_utility, state, country], &utility);
+        let wanted = [(item_utility, Some(utility.clone())), (state, place.clone().map(|p| p.0)), (country, place.clone().map(|p| p.1))];
+        let updates: Vec<Value> = mine.iter().filter_map(|row| {
+            let cells: Vec<Value> = wanted.iter().filter(|(id, value)| value.is_some() && cell_text(row, *id).is_none()).map(|(id, value)| json!({"columnId": id, "value": value})).collect();
+            (!cells.is_empty()).then(|| json!({"id": row["id"], "cells": cells}))
+        }).collect();
+        let note = match (updates.is_empty(), put(agent, token, &format!("sheets/{}/rows", s.items_sheet), &Value::from(updates.clone()))) {
+            (true, _) | (false, Ok(_)) => None,
+            (false, Err(Fail::Refused(why))) => Some(format!("Utility not copied to the item rows: {why}")),
+            (false, Err(wait)) => return Err(wait),
+        };
+        db::write_progress(db, mail_id, "done", None, None, note.as_deref())?;
+        let (state, country) = place.unwrap_or(("no STATE known".into(), "no Country known".into()));
+        match note {
+            Some(why) => println!("[mail {mail_id}] Smartsheet: {docket}, {why}"),
+            None if updates.is_empty() => println!("[mail {mail_id}] Smartsheet: {docket}, Utility {utility}: the item rows already had it"),
+            None => println!("[mail {mail_id}] Smartsheet: {docket}, Utility {utility} / {state} / {country} filled in {} item row(s)", updates.len()),
+        }
+        done += 1;
+    }
+    Ok(done)
+}
+
+/// PUT JSON to the API.
+fn put(agent: &ureq::Agent, token: &str, path: &str, body: &Value) -> std::result::Result<Value, Fail> {
+    let sent = agent.put(format!("{API}/{path}")).header("Authorization", format!("Bearer {token}")).header("Content-Type", "application/json").send(body.to_string().as_bytes());
+    let mut response = sent.map_err(|e| Fail::Wait(format!("Smartsheet could not be reached: {e}")))?;
+    let status = response.status().as_u16();
+    answer(status, &response.body_mut().read_to_string().unwrap_or_default())
 }
 
 /// Rows read from the end of the register to find where the new row goes.
@@ -314,7 +422,7 @@ pub fn run(cfg: &Smartsheet, db: &mut postgres::Client) -> Result<usize> {
         return Ok(0);
     };
     let waiting = db::to_write(db, PER_CYCLE)?;
-    if waiting.is_empty() {
+    if waiting.is_empty() && !backfill_due() {
         return Ok(0);
     }
     let agent = crate::gmail::analyse::http_agent();
@@ -341,6 +449,13 @@ pub fn run(cfg: &Smartsheet, db: &mut postgres::Client) -> Result<usize> {
                 println!("[mail {}] not written, left for a person: {why} | {subject}", mail.id);
             }
             Err(Fail::Wait(why)) => return Err(format!("{written} mail(s) written to Smartsheet, the rest wait: {why}").into()),
+        }
+    }
+    if backfill_due() {
+        // shortcut: a failed check is tried again next cycle, not 30 minutes later
+        backfill(&sheets, db).map_err(|fail| format!("the Utility of the item rows waits: {}", wait(fail)))?;
+        if let Ok(mut last) = LAST_BACKFILL.lock() {
+            *last = Some(std::time::Instant::now());
         }
     }
     Ok(written)
@@ -415,6 +530,29 @@ mod tests {
         ]});
         assert_eq!(row_with(&tail, 5, "ASS181220260805"), Some(12));
         assert_eq!(row_with(&tail, 5, "VIK111220261024"), None);
+    }
+
+    #[test]
+    fn state_and_country_as_people_chose_them() {
+        let rows = json!({"rows": [
+            {"cells": [{"columnId": 1, "value": "Open Market"}, {"columnId": 2, "value": "UNIVERSAL"}, {"columnId": 3, "value": "India"}]},
+            {"cells": [{"columnId": 1, "value": "Open Market"}, {"columnId": 2, "value": "EXPORT"}, {"columnId": 3, "value": "Togo"}]},
+            {"cells": [{"columnId": 1, "displayValue": "open  market"}, {"columnId": 2, "value": "UNIVERSAL"}, {"columnId": 3, "value": "India"}]},
+            {"cells": [{"columnId": 1, "value": "TP Western Odisha Distribution Ltd. (TPWODL)"}, {"columnId": 2, "value": "Odisha"}, {"columnId": 3, "value": "India"}]},
+            {"cells": [{"columnId": 1, "value": "Open Market"}]},
+        ]});
+        let place = |utility: &str| usual_place(&rows, [1, 2, 3], utility);
+        assert_eq!(place("Open Market"), Some(("UNIVERSAL".into(), "India".into())));
+        assert_eq!(place("TP Western Odisha Distribution Ltd. (TPWODL)"), Some(("Odisha".into(), "India".into())));
+        // A utility nobody entered before: no STATE or Country is guessed.
+        assert_eq!(place("New Utility Ltd"), None);
+        // A tie goes to the first row found.
+        let tie = json!({"rows": [
+            {"cells": [{"columnId": 1, "value": "X"}, {"columnId": 2, "value": "Bihar"}, {"columnId": 3, "value": "India"}]},
+            {"cells": [{"columnId": 1, "value": "X"}, {"columnId": 2, "value": "Odisha"}, {"columnId": 3, "value": "India"}]},
+        ]});
+        assert_eq!(usual_place(&tie, [1, 2, 3], "X"), Some(("Bihar".into(), "India".into())));
+        assert_eq!(cell_text(&json!({"cells": [{"columnId": 9, "value": "  "}]}), 9), None);
     }
 
     #[test]

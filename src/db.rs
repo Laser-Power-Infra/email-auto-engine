@@ -378,6 +378,18 @@ pub fn write_progress(db: &mut Client, email_id: i64, state: &str, docket_no: Op
     Ok(())
 }
 
+/// Written mails of the last 30 days whose item rows may still lack the register's Utility:
+/// (id, Docket No, register row id, `entry_proposed` as text).
+pub fn to_backfill(db: &mut Client) -> Result<Vec<(i64, String, i64, String)>> {
+    let rows = db.query(
+        "SELECT id, docket_no, sheet_row_id, entry_proposed::text FROM emails
+         WHERE write_state = 'written' AND docket_no IS NOT NULL AND sheet_row_id IS NOT NULL AND entry_proposed IS NOT NULL
+           AND COALESCE(sent_at, analysed_at) > now() - interval '30 days' ORDER BY id",
+        &[],
+    )?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect())
+}
+
 /// The `usage` numbers of every LLM call of the last 24 hours, for the money limit.
 pub fn usage_last_day(db: &mut Client) -> Result<Vec<String>> {
     let rows = db.query("SELECT usage::text FROM emails WHERE usage IS NOT NULL AND analysed_at > now() - interval '24 hours'", &[])?;
