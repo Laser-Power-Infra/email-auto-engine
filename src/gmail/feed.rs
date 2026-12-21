@@ -35,7 +35,7 @@ fn failed(status: u16, why: &str) -> Reply {
 }
 
 /// Compares in the same time whatever the bytes are, so the answer time says nothing about the key.
-pub(crate) fn same(a: &[u8], b: &[u8]) -> bool {
+fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
@@ -173,26 +173,19 @@ fn handle(request: Request, key: &str, token_env: &str, sheet_id: u64) {
     }
 }
 
-/// Starts the feed and the page (src/ui.rs) in a thread of their own, on one port. The feed needs its key and the
-/// register, the page needs UI_PASSWORD; with neither no port is opened at all.
+/// Starts the tables page (src/ui.rs) and the feed in a thread of their own, on one port. The feed needs its key and
+/// the register; the page is always on.
 pub fn start(sheet: Option<&Smartsheet>) {
     let key = std::env::var("GTP_FEED_API_KEY").unwrap_or_default().trim().to_string();
-    let password = std::env::var("UI_PASSWORD").unwrap_or_default().trim().to_string();
     let gtp = sheet.filter(|_| !key.is_empty()).map(|sheet| (sheet.token_env.clone(), sheet.enquiry_sheet));
     if gtp.is_none() {
         println!("GTP feed: off (it needs GTP_FEED_API_KEY and a [smartsheet] block)");
     }
-    if password.is_empty() {
-        println!("Tables page: off (it needs UI_PASSWORD)");
-    }
-    if gtp.is_none() && password.is_empty() {
-        return;
-    }
     let server = match Server::http(("0.0.0.0", PORT)) {
         Ok(server) => server,
-        Err(e) => return eprintln!("GTP feed and tables page: off, port {PORT} could not be opened: {e}"),
+        Err(e) => return eprintln!("Tables page and GTP feed: off, port {PORT} could not be opened: {e}"),
     };
-    println!("Listening on port {PORT}:{}{}", if gtp.is_some() { " GTP feed" } else { "" }, if password.is_empty() { "" } else { " tables page" });
+    println!("Listening on port {PORT}: tables page{}", if gtp.is_some() { " and GTP feed" } else { "" });
     // shortcut: one request at a time, fine for one caller and a few people; hand requests to worker threads if it gets slow
     std::thread::spawn(move || {
         server.incoming_requests().for_each(|request| match &gtp {
@@ -201,7 +194,7 @@ pub fn start(sheet: Option<&Smartsheet>) {
             _ if request.url().starts_with("/api/gtp/") => {
                 let _ = request.respond(Response::from_string("the GTP feed is off").with_status_code(404));
             }
-            _ => crate::ui::handle(request, &password),
+            _ => crate::ui::handle(request),
         })
     });
 }

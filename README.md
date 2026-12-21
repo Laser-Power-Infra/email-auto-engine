@@ -61,9 +61,9 @@ Prints one line per mailbox, for example `login OK, Gmail thread ids: yes, Trash
 
 It never gives out the full original mail (`raw`) or the mail's HTML, only the plain text.
 
-- **On the server:** `http://<server-IP>:4185/`, the same port as the GTP feed. It is on only when `UI_PASSWORD` is in `.env.production`. The browser asks for it once; any user name works.
-- **From a PC, without reading any mail:** set `UI_PASSWORD` in `.env`, run `iex "$run -p 4185:8080 rust:1 cargo run -- --ui"`, then open `http://localhost:4185/`.
-- **The password travels unencrypted** (plain HTTP) on the office network. Keep the port closed to the internet.
+- **On the server:** `http://<server-IP>:4185/`, the same port as the GTP feed. It is always on while the engine runs.
+- **From a PC, without reading any mail:** run `iex "$run -p 4185:8080 rust:1 cargo run -- --ui"`, then open `http://localhost:4185/`.
+- **No login**, like the freight bill desk: anyone who can reach the port can read the mails. Keep port 4185 closed to the internet.
 
 Or open the database of `DATABASE_URL` with any Postgres program. On the server:
 
@@ -428,7 +428,7 @@ flowchart LR
 | `src/gmail/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
 | `src/gmail/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
 | `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. It also serves the tables page, on the same port. |
-| `src/ui.rs`, `src/ui.html` | The tables page (section 5): read-only, behind `UI_PASSWORD`. |
+| `src/ui.rs`, `src/ui.html` | The tables page (section 5): read-only, no login. |
 | **`src/laserpower/`: the Laser Power mailbox** | The work on the `flow = "laserpower"` mailboxes: saves the Inbox mails whose subject fits a category, and saves the mails in Sent that went to the `sent_to` addresses and gives each to the POST API (section 9). |
 | `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
 

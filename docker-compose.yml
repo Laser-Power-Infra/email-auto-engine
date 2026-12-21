@@ -15,7 +15,8 @@ services:
     volumes:
       - ./config.toml:/app/config.toml:ro
 
-    # The GTP feed (README "GTP feed"). It answers only with the key, and only when GTP_FEED_API_KEY is set.
+    # The tables page, http://<server-IP>:4185/ (README section 5, no login), and the GTP feed (README "GTP feed"),
+    # which answers only with the key, and only when GTP_FEED_API_KEY is set.
     ports:
       - "4185:8080"
 

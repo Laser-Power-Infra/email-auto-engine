@@ -1,9 +1,7 @@
 //! The page that shows the engine's tables (mails, files, Sent notes, folder marks). Read-only.
-//! It opens only with `UI_PASSWORD` in `.env`: the browser asks for it once (Basic login, any user name).
+//! No login: anyone who can reach the port can open it, like the freight bill desk. Keep the port off the internet.
 
-use crate::gmail::feed::same;
 use crate::{db, fetch};
-use base64::Engine;
 use tiny_http::{Header, Method, Request, Response};
 
 const PAGE: &str = include_str!("ui.html");
@@ -37,18 +35,8 @@ fn decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The password of a Basic login header, if it is one.
-fn password(header: &str) -> Option<String> {
-    let given = base64::engine::general_purpose::STANDARD.decode(header.strip_prefix("Basic ")?.trim()).ok()?;
-    let given = String::from_utf8(given).ok()?;
-    Some(given.split_once(':')?.1.to_string())
-}
-
-/// What a request asks for, or the status to refuse it with. The password is checked before anything else.
-fn route(get: bool, url: &str, login: Option<&str>, want: &str) -> Result<Route, u16> {
-    if want.is_empty() || !login.and_then(password).is_some_and(|given| same(given.as_bytes(), want.as_bytes())) {
-        return Err(401);
-    }
+/// What a request asks for, or the status to refuse it with.
+fn route(get: bool, url: &str) -> Result<Route, u16> {
     if !get {
         return Err(405);
     }
@@ -84,12 +72,9 @@ fn answer(route: Route) -> Result<(u16, &'static str, String), Box<dyn std::erro
     })
 }
 
-/// Answers one request of the page. `want` is UI_PASSWORD; empty = the page is off.
-pub fn handle(request: Request, want: &str) {
-    let login = request.headers().iter().find(|h| h.field.equiv("Authorization")).map(|h| h.value.as_str().to_string());
-    let (status, kind, body) = match route(*request.method() == Method::Get, request.url(), login.as_deref(), want) {
-        Err(401) if want.is_empty() => (404, "text/plain", "the page is off (UI_PASSWORD is not set)".to_string()),
-        Err(401) => (401, "text/plain", "password needed".to_string()),
+/// Answers one request of the page.
+pub fn handle(request: Request) {
+    let (status, kind, body) = match route(*request.method() == Method::Get, request.url()) {
         Err(status) => (status, "text/plain", "no such page".to_string()),
         Ok(route) => answer(route).unwrap_or_else(|e| {
             eprintln!("[{}] page: {e}", fetch::now());
@@ -97,12 +82,8 @@ pub fn handle(request: Request, want: &str) {
         }),
     };
     let header = |name: &str, value: &str| Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("plain ASCII header");
-    let mut response = Response::from_string(body).with_status_code(status).with_header(header("Content-Type", kind));
-    if status == 401 {
-        response = response.with_header(header("WWW-Authenticate", "Basic realm=\"Email engine\", charset=\"UTF-8\""));
-    }
     // The page shows customers' mails: no copy kept by the browser or a proxy.
-    response = response.with_header(header("Cache-Control", "no-store"));
+    let response = Response::from_string(body).with_status_code(status).with_header(header("Content-Type", kind)).with_header(header("Cache-Control", "no-store"));
     if let Err(e) = request.respond(response) {
         eprintln!("[{}] page: the answer could not be sent: {e}", fetch::now());
     }
@@ -112,26 +93,12 @@ pub fn handle(request: Request, want: &str) {
 mod tests {
     use super::*;
 
-    fn login(pass: &str) -> String {
-        format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("anyone:{pass}")))
-    }
-
-    #[test]
-    fn password_is_checked_before_anything_else() {
-        let good = login("s3cret");
-        assert_eq!(route(true, "/", None, "s3cret"), Err(401));
-        assert_eq!(route(true, "/", Some(&login("s3cre")), "s3cret"), Err(401));
-        assert_eq!(route(true, "/", Some("Bearer s3cret"), "s3cret"), Err(401));
-        assert_eq!(route(true, "/nothing", Some(&login("")), "s3cret"), Err(401));
-        // No password set: the page is closed, even to an empty login.
-        assert_eq!(route(true, "/", Some(&login("")), ""), Err(401));
-        assert_eq!(route(true, "/", Some(&good), "s3cret"), Ok(Route::Page));
-        assert_eq!(route(false, "/", Some(&good), "s3cret"), Err(405));
-    }
-
     #[test]
     fn routes_and_filters() {
-        let ask = |url: &str| route(true, url, Some(&login("k")), "k");
+        let ask = |url: &str| route(true, url);
+        assert_eq!(ask("/"), Ok(Route::Page));
+        // Read-only: nothing but GET.
+        assert_eq!(route(false, "/api/ui/folders"), Err(405));
         assert_eq!(
             ask("/api/ui/emails?page=2&mailbox=puja.agarwal%40laserpowerinfra.com&category=&q=cable+drum"),
             Ok(Route::Emails { page: 2, mailbox: Some("puja.agarwal@laserpowerinfra.com".into()), category: None, search: Some("cable drum".into()) })
