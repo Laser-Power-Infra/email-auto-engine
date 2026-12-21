@@ -182,7 +182,7 @@ What is not written:
 - A row whose **Reference No is already in the register**: someone entered it by hand. It is noted `refused` with the Docket No found.
 - Mails analysed **before** `write = true`: they never come through that point again.
 
-Each stage is noted in `emails.write_state` (`waiting`, `row`, `items`, `written`, or `refused`), with `docket_no`, `sheet_row_id` and `write_note`, so a stage that went through is never done twice. If Smartsheet cannot be reached, the mail waits and goes on from where it stopped in the next cycle.
+Each stage is noted in `emails.write_state` (`waiting`, `submitted` with the form, `row`, `items`, `written`, or `refused`), with `docket_no`, `sheet_row_id` and `write_note`, so a stage that went through is never done twice. If Smartsheet cannot be reached, the mail waits and goes on from where it stopped in the next cycle.
 
 ```sql
 SELECT id, write_state, docket_no, write_note, subject FROM emails WHERE write_state IS NOT NULL ORDER BY id DESC;
@@ -190,6 +190,20 @@ UPDATE emails SET write_state = 'waiting' WHERE id = …;   -- put one mail (a H
 ```
 
 `--write` runs only the write step once, for the mails in line, without reading or analysing any mail: `iex "$run rust:1 cargo run -- --write"`.
+
+### Write through the form
+
+An Editor may not fill the register's locked columns (Enquiry Date, Party Name, ...) through the API; Smartsheet answers `CANT_EDIT_LOCKED_COLUMN`. The entry form may. With this line in `[smartsheet]` the register row goes in through the form, the way staff enter it:
+
+```toml
+form = { url = "https://app.smartsheet.com/b/form/019763de06017a5e8d1903c7ea348563", filler = "http://email-form-filler:3000" }
+```
+
+- The **form filler** (`form/fill.js`, its own container `email-form-filler`, no port) is a Chromium logged in as `ACCOUNT_EMAIL` with `ACCOUNT_PASSWORD` from `.env.production`: work email, "More sign-in options", "Sign in with email and password". It logs in again by itself when the session ends.
+- Step 1 then becomes: the form gets the 7 fields, and its **File Upload** gets the mail's print `Gmail - <subject>.pdf` and the mail's own files. Smartsheet puts the row in and numbers it; the engine finds it by its Reference No at the end of the register to get the Docket No. Step 2 (items) uses the API as before; step 3 is not needed, the files came with the form.
+- Once Submit is clicked the mail is noted `submitted` and is never sent to the form again. If the row does not turn up within a minute it is noted `refused` ("check it by hand"), so a doubt never makes a second row.
+- A party the form's list does not have, an empty field, or a file the form will not take: `refused`, left for a person. A failed login or a changed page: nothing was submitted, the mail waits for the next cycle and the form filler's log says why.
+- Nobody sees the browser, so its log shows every step: the form opened, the login, each file attached, each field with what was typed, Submit, and what Smartsheet showed after it (or where it stopped). Read it with `docker compose logs -f email-form-filler`. The page after the last submit and after the last failure are kept as pictures: `docker cp email-form-filler:/tmp/last.png .` (or `/tmp/failed.png`).
 
 ### Follow one mail in the log
 
@@ -429,6 +443,7 @@ flowchart LR
 | `src/gmail/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
 | `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. It also serves the tables page, on the same port. |
 | `src/ui.rs`, `src/ui.html` | The tables page (section 5): read-only, no login. |
+| `form/` | The form filler: enters register rows through the Sales Enquiry 3 form with a browser ("Write through the form"). |
 | **`src/laserpower/`: the Laser Power mailbox** | The work on the `flow = "laserpower"` mailboxes: saves the Inbox mails whose subject fits a category, and saves the mails in Sent that went to the `sent_to` addresses and gives each to the POST API (section 9). |
 | `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
 

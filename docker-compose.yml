@@ -32,6 +32,25 @@ services:
     networks:
       - infra
 
+  # The form filler (form/fill.js): a browser logged in as ACCOUNT_EMAIL / ACCOUNT_PASSWORD (.env.production) that
+  # enters register rows through the Sales Enquiry 3 form. Used only with `form` under [smartsheet] in config.toml.
+  # No port: only the engine calls it, at http://email-form-filler:3000 on the infra network.
+  email-form-filler:
+    image: ghcr.io/laser-power-infra/email-form-filler:${APP_VERSION:-latest}
+    container_name: email-form-filler
+    env_file:
+      - .env.production
+    restart: unless-stopped
+    # Chromium needs more shared memory than Docker's 64 MB default.
+    shm_size: "1gb"
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+    networks:
+      - infra
+
 networks:
   infra:
     external: true

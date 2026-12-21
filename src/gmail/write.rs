@@ -2,8 +2,11 @@
 //! puts it there. The register row first (Smartsheet numbers it: the Docket No), then the item rows under that number,
 //! then the mail's PDF print and its files on the register row. Tender/ Purchase and the UIC box stay empty, as the
 //! form leaves them. Each stage is noted in the database, so a stage that went through is never done twice.
+//! With `[smartsheet] form` the register row, the print and the files go in through the entry form itself (the
+//! browser in form/), for an account the API may not let fill the locked columns; only the item rows use the API.
 
-use crate::config::Smartsheet;
+use crate::config::{Form, Smartsheet};
+use base64::Engine;
 use crate::db::{self, ToWrite};
 use crate::gmail::sheet::{self, squash};
 use serde_json::{Value, json};
@@ -139,6 +142,80 @@ fn last_filled(tail: &Value, docket_column: u64) -> Option<i64> {
     tail["rows"].as_array().into_iter().flatten().rev().find(filled).and_then(|row| row["id"].as_i64())
 }
 
+/// The last rows of the register, with only the given columns ("id,id").
+fn tail(agent: &ureq::Agent, token: &str, sheet_id: u64, column_ids: &str) -> std::result::Result<Value, Fail> {
+    let first = column_ids.split(',').next().unwrap_or("");
+    let count = sheet::get(agent, token, &format!("sheets/{sheet_id}?pageSize=1&columnIds={first}")).map_err(Fail::Wait)?["totalRowCount"].as_u64().unwrap_or(0);
+    sheet::get(agent, token, &format!("sheets/{sheet_id}?pageSize={TAIL}&page={}&columnIds={column_ids}", count.div_ceil(TAIL).max(1))).map_err(Fail::Wait)
+}
+
+/// The id of the last row whose cell in `column` is `value` (spaces and case aside).
+fn row_with(tail: &Value, column: u64, value: &str) -> Option<i64> {
+    let same = |row: &&Value| {
+        let cell = row["cells"].as_array().into_iter().flatten().find(|c| c["columnId"].as_u64() == Some(column));
+        cell.and_then(|c| c["displayValue"].as_str().or(c["value"].as_str())).is_some_and(|got| squash(got).eq_ignore_ascii_case(&squash(value)))
+    };
+    tail["rows"].as_array().into_iter().flatten().rev().find(same).and_then(|row| row["id"].as_i64())
+}
+
+/// The form's fields from the proposed row: the date as the form's MM/DD/YYYY, every value on one line.
+fn form_fields(enquiry: &Value) -> Value {
+    let text = |key: &str| enquiry[key].as_str().map(squash).unwrap_or_default();
+    let date = text("enquiry_date");
+    let date = match (date.get(0..4), date.get(5..7), date.get(8..10)) {
+        (Some(year), Some(month), Some(day)) => format!("{month}/{day}/{year}"),
+        _ => date,
+    };
+    let mut fields = json!({"enquiry_date": date});
+    for key in ["party", "email", "subject", "reference_no", "contact_person", "contact_no"] {
+        fields[key] = text(key).into();
+    }
+    fields
+}
+
+/// The register row through the entry form, with the print and the files. Smartsheet gives no id back, so the row
+/// is then found by its Reference No at the end of the register.
+fn by_form(s: &Sheets, form: &Form, enquiry: &Value, reference: &str, files: &[File], mail_id: i64, db: &mut postgres::Client) -> std::result::Result<i64, Fail> {
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let files: Vec<Value> = files.iter().map(|(name, kind, data)| json!({"name": name, "type": kind, "data": base64.encode(data)})).collect();
+    let body = json!({"form_url": form.url, "fields": form_fields(enquiry), "files": files});
+    let sent = s.agent.post(format!("{}/submit", form.filler.trim_end_matches('/'))).header("Content-Type", "application/json").send(body.to_string().as_bytes());
+    let mut response = sent.map_err(|e| Fail::Wait(format!("the form filler could not be reached: {e}")))?;
+    let status = response.status().as_u16();
+    let said = response.body_mut().read_to_string().unwrap_or_default();
+    match status {
+        200..=299 => {}
+        400 => return Err(Fail::Refused(format!("the entry form: {said}"))),
+        _ => return Err(Fail::Wait(format!("the form filler answered {status}: {said}"))),
+    }
+    // Submitted: from here the mail is never sent to the form again, even if this process stops now.
+    db::write_progress(db, mail_id, "submitted", None, None, None)?;
+    println!("[mail {mail_id}] Smartsheet: entry form submitted with {} file(s)", files.len());
+    let reference_column = column(&s.register, "Reference No")?;
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if let Some(id) = row_with(&tail(&s.agent, &s.token, s.cfg.enquiry_sheet, &reference_column.to_string())?, reference_column, reference) {
+            return Ok(id);
+        }
+    }
+    Err(Fail::Refused(format!("the entry form was submitted, but no row with Reference No {reference} turned up in the register within a minute; check it by hand")))
+}
+
+/// A file for the row: name, content type, bytes.
+type File = (String, String, Vec<u8>);
+
+/// The files people attach with the form: the mail's PDF print first, then the mail's own files.
+fn files_of(mail: &ToWrite, db: &mut postgres::Client) -> std::result::Result<Vec<File>, Fail> {
+    let parsed = crate::fetch::parse(&mail.raw).ok_or_else(|| Fail::Refused("the saved mail cannot be read".into()))?;
+    let mailbox: String = db.query_one("SELECT mailbox FROM emails WHERE id = $1", &[&mail.id]).map_err(|e| Fail::Wait(e.to_string()))?.get(0);
+    let print = (sheet::print_name(parsed.subject.as_deref().unwrap_or("")), "application/pdf".to_string(), crate::gmail::print::pdf(&mailbox, &parsed));
+    let own = parsed.attachments.iter().filter(|file| crate::gmail::analyse::carried(file)).map(|file| {
+        let name = file.filename.clone().unwrap_or_else(|| "attachment".into());
+        (name, file.content_type.clone().unwrap_or_else(|| "application/octet-stream".into()), file.data.clone())
+    });
+    Ok(std::iter::once(print).chain(own).collect())
+}
+
 /// The Docket No Smartsheet gave the row.
 fn docket_of(agent: &ureq::Agent, token: &str, sheet_id: u64, row_id: i64, docket_column: u64) -> std::result::Result<String, Fail> {
     let row = sheet::get(agent, token, &format!("sheets/{sheet_id}/rows/{row_id}")).map_err(Fail::Wait)?;
@@ -168,17 +245,21 @@ fn one(s: &Sheets, mail: &ToWrite, db: &mut postgres::Client) -> std::result::Re
         if let Some(docket) = entered_before(agent, token, register_sheet, &reference)? {
             return Err(Fail::Refused(format!("Reference No {reference} is already in the register ({docket})")));
         }
-        let docket_column = column(&s.register, "Docket No")?;
-        let count = sheet::get(agent, token, &format!("sheets/{register_sheet}?pageSize=1&columnIds={docket_column}")).map_err(Fail::Wait)?["totalRowCount"].as_u64().unwrap_or(0);
-        let tail = sheet::get(agent, token, &format!("sheets/{register_sheet}?pageSize={TAIL}&page={}&columnIds={docket_column}", count.div_ceil(TAIL).max(1))).map_err(Fail::Wait)?;
-        let mut new_row = json!({"cells": register_cells(&row["enquiry"], &s.register)?});
-        match last_filled(&tail, docket_column) {
-            Some(above) => new_row["siblingId"] = above.into(),
-            None => new_row["toBottom"] = true.into(),
-        }
-        let body = json!([new_row]);
-        let added = post(agent, token, &format!("sheets/{register_sheet}/rows"), "application/json", None, body.to_string().as_bytes())?;
-        let id = added["result"][0]["id"].as_i64().ok_or_else(|| Fail::Wait("Smartsheet gave no id for the new register row".into()))?;
+        let id = match &s.cfg.form {
+            Some(form) => by_form(s, form, &row["enquiry"], &reference, &files_of(mail, db)?, mail.id, db)?,
+            None => {
+                let docket_column = column(&s.register, "Docket No")?;
+                let tail = tail(agent, token, register_sheet, &docket_column.to_string())?;
+                let mut new_row = json!({"cells": register_cells(&row["enquiry"], &s.register)?});
+                match last_filled(&tail, docket_column) {
+                    Some(above) => new_row["siblingId"] = above.into(),
+                    None => new_row["toBottom"] = true.into(),
+                }
+                let body = json!([new_row]);
+                let added = post(agent, token, &format!("sheets/{register_sheet}/rows"), "application/json", None, body.to_string().as_bytes())?;
+                added["result"][0]["id"].as_i64().ok_or_else(|| Fail::Wait("Smartsheet gave no id for the new register row".into()))?
+            }
+        };
         db::write_progress(db, mail.id, "row", None, Some(id), None)?;
         println!("[mail {}] Smartsheet: register row added", mail.id);
         (state, row_id) = ("row".into(), Some(id));
@@ -200,20 +281,18 @@ fn one(s: &Sheets, mail: &ToWrite, db: &mut postgres::Client) -> std::result::Re
         println!("[mail {}] Smartsheet: {docket}, {count} item row(s) added", mail.id);
     }
 
+    // The files went in with the form.
+    if s.cfg.form.is_some() {
+        db::write_progress(db, mail.id, "written", Some(&docket), None, None)?;
+        return Ok((docket, None));
+    }
     // The files: the print first, then the mail's own files, as people attach them with the form.
-    let parsed = crate::fetch::parse(&mail.raw).ok_or_else(|| Fail::Refused("the saved mail cannot be read".into()))?;
-    let mailbox: String = db.query_one("SELECT mailbox FROM emails WHERE id = $1", &[&mail.id]).map_err(|e| Fail::Wait(e.to_string()))?.get(0);
-    let print = (sheet::print_name(parsed.subject.as_deref().unwrap_or("")), "application/pdf".to_string(), crate::gmail::print::pdf(&mailbox, &parsed));
-    let own = parsed.attachments.iter().filter(|file| crate::gmail::analyse::carried(file)).map(|file| {
-        let name = file.filename.clone().unwrap_or_else(|| "attachment".into());
-        (name, file.content_type.clone().unwrap_or_else(|| "application/octet-stream".into()), file.data.clone())
-    });
     // After a cut-off cycle, the files already on the row are not attached again.
     let path = format!("sheets/{register_sheet}/rows/{row_id}/attachments");
     let there = sheet::get(agent, token, &path).map_err(Fail::Wait)?;
     let there: Vec<&str> = there["data"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
     let mut not_attached = Vec::new();
-    for (name, content_type, data) in std::iter::once(print).chain(own) {
+    for (name, content_type, data) in files_of(mail, db)? {
         let name = header_name(&name);
         if there.contains(&name.as_str()) {
             continue;
@@ -318,6 +397,24 @@ mod tests {
         assert_eq!(last_filled(&tail, 7), Some(12));
         assert_eq!(last_filled(&json!({"rows": [{"id": 13, "cells": [{"columnId": 7}]}]}), 7), None);
         assert_eq!(last_filled(&json!({}), 7), None);
+    }
+
+    #[test]
+    fn form_fields_and_finding_the_row_after() {
+        let enquiry = json!({"enquiry_date": "2026-12-18", "party": "ASSOCIATED POWER  STRUCTURES PVT. LTD.", "email": "buyer@aps.in", "subject": "Fwd:\n Inquiry",
+                             "reference_no": "ASS181220260805", "contact_person": "NA", "contact_no": null, "type": "Tender"});
+        assert_eq!(form_fields(&enquiry), json!({"enquiry_date": "12/18/2026", "party": "ASSOCIATED POWER STRUCTURES PVT. LTD.", "email": "buyer@aps.in",
+            "subject": "Fwd: Inquiry", "reference_no": "ASS181220260805", "contact_person": "NA", "contact_no": ""}));
+        // An empty field stays empty: the form filler refuses the row and it waits for a person.
+        assert_eq!(form_fields(&json!({}))["enquiry_date"], "");
+
+        let tail = json!({"rows": [
+            {"id": 11, "cells": [{"columnId": 5, "value": "ASS181220260805"}]},
+            {"id": 12, "cells": [{"columnId": 5, "displayValue": " ass181220260805 "}]},
+            {"id": 13, "cells": [{"columnId": 5}]},
+        ]});
+        assert_eq!(row_with(&tail, 5, "ASS181220260805"), Some(12));
+        assert_eq!(row_with(&tail, 5, "VIK111220261024"), None);
     }
 
     #[test]

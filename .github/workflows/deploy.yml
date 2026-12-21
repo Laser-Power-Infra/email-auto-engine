@@ -60,6 +60,17 @@ jobs:
             ghcr.io/${{ steps.repo_owner.outputs.owner }}/email-auto-engine:latest
             ghcr.io/${{ steps.repo_owner.outputs.owner }}/email-auto-engine:${{ steps.vars.outputs.short_sha }}
 
+      - name: Build and Push the form filler's image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./form
+          push: true
+          cache-from: type=gha,scope=form
+          cache-to: type=gha,mode=max,scope=form
+          tags: |
+            ghcr.io/${{ steps.repo_owner.outputs.owner }}/email-form-filler:latest
+            ghcr.io/${{ steps.repo_owner.outputs.owner }}/email-form-filler:${{ steps.vars.outputs.short_sha }}
+
   deploy:
     name: Deploy to Server
     needs: build-and-push
@@ -91,16 +102,17 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          docker compose pull email-auto-engine
-          docker compose up -d --no-deps email-auto-engine
+          docker compose pull email-auto-engine email-form-filler
+          docker compose up -d --no-deps email-auto-engine email-form-filler
 
-          # Keep the latest and the previous image, remove older ones.
-          $repo = "ghcr.io/laser-power-infra/email-auto-engine"
-          $allImages = docker images --filter "reference=$repo" --format "{{.ID}}" | Select-Object -Unique
-          $oldImages = $allImages | Select-Object -Skip 2
-          if ($oldImages) {
-              Write-Host "Cleaning up old images: $oldImages"
-              $oldImages | ForEach-Object { docker rmi -f $_ }
+          # Keep the latest and the previous image of each, remove older ones.
+          foreach ($repo in "ghcr.io/laser-power-infra/email-auto-engine", "ghcr.io/laser-power-infra/email-form-filler") {
+              $allImages = docker images --filter "reference=$repo" --format "{{.ID}}" | Select-Object -Unique
+              $oldImages = $allImages | Select-Object -Skip 2
+              if ($oldImages) {
+                  Write-Host "Cleaning up old images: $oldImages"
+                  $oldImages | ForEach-Object { docker rmi -f $_ }
+              }
           }
           docker image prune -f
 

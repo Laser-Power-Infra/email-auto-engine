@@ -77,6 +77,10 @@ types = { purchase_enquiry = "Purchase", tender_enquiry = "Tender", laser_tender
 # files on the register row. HOLD rows are left for a person. See README "Write to Smartsheet".
 # item_sheet = 1234567890123457        # the item list sheet id: in Smartsheet, File > Properties
 # write      = true
+# If the token's account may not fill the register's locked columns (an Editor): the register row, the mail's print
+# and its files go in through the entry form instead, by the form filler (form/, docker-compose.yml), logged in with
+# ACCOUNT_EMAIL / ACCOUNT_PASSWORD from .env. Only the item rows then use the API. README "Write through the form".
+# form = { url = "https://app.smartsheet.com/b/form/...", filler = "http://email-form-filler:3000" }
 
 # Optional: every file of a new mail goes to a Google Drive folder and the database keeps only its link.
 # Make the folder once with `--drive-setup` (it prints the id). Login: GOOGLE_* in .env. README "Files on Google Drive".

@@ -858,6 +858,7 @@ mod tests {
             gem_sender: None,
             item_sheet: None,
             write: false,
+            form: None,
         };
         assert_eq!(category(&sheet, "Laser Tender").as_deref(), Some("laser_tender"));
         // A type the settings do not list gets no row.

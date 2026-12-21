@@ -571,6 +571,7 @@ mod tests {
             gem_sender: Some("Auto@Us.com".into()),
             item_sheet: None,
             write: false,
+            form: None,
         };
         let register = Register {
             parties: vec!["CUSTOMER  INDIA LTD".into(), "GOVERNMENT-E-MARKETPLACE (GEM)".into()],

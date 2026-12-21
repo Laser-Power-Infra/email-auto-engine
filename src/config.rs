@@ -125,6 +125,18 @@ pub struct Smartsheet {
     /// true: every new WRITE row goes into the two sheets with its files. false (also without the line): dry run.
     #[serde(default)]
     pub write: bool,
+    /// The register row (with the print and the files) goes in through the entry form, by the browser in form/, for
+    /// an account that may not fill the register's locked columns. Without it the row goes in through the API.
+    pub form: Option<Form>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Form {
+    /// The form's link; it must fill `enquiry_sheet`.
+    pub url: String,
+    /// The form filler's address on the Docker network, "http://email-form-filler:3000".
+    pub filler: String,
 }
 
 #[derive(Deserialize)]

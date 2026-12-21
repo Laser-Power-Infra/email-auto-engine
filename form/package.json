@@ -1,0 +1,9 @@
+{
+  "name": "email-form-filler",
+  "private": true,
+  "description": "Enters a register row through the Sales Enquiry 3 form (see fill.js)",
+  "main": "fill.js",
+  "dependencies": {
+    "playwright": "1.66.1"
+  }
+}
