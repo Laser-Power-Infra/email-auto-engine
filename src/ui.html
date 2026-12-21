@@ -1,0 +1,356 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Email engine</title>
+<script>document.documentElement.dataset.theme = localStorage.getItem("theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");</script>
+<style>
+  /* The look of the freight bill desk (invoice/DESIGN.md): the same tokens, tabs, board, sheet and theme switch. */
+  :root {
+    --ground:#121417; --panel:#16191d; --tile:#1d2126; --tile-hi:#252a30; --plate:#0c0e10;
+    --line:rgba(239,236,228,.09); --line-2:rgba(239,236,228,.16);
+    --ink:#efece4; --ink-2:#a7adb3; --ink-3:#8f969d;
+    --amber:#f2b632; --green:#3fb37f; --red:#ee6b56;
+    --sans:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,sans-serif;
+    --board:"Bahnschrift SemiCondensed","Bahnschrift","DIN Alternate","Roboto Condensed","Arial Narrow",sans-serif;
+    --mono:"Cascadia Mono",Consolas,ui-monospace,monospace;
+    --out:cubic-bezier(.16,1,.3,1);
+    --split:#0d0f11; --hover:#2d333a; --shade:rgba(0,0,0,.75);
+    color-scheme:dark;
+  }
+  :root[data-theme=light] {
+    --ground:#e9ecef; --panel:#f7f8f9; --tile:#e1e5e9; --tile-hi:#d6dbe0; --plate:#dde1e5;
+    --line:rgba(18,20,23,.1); --line-2:rgba(18,20,23,.18);
+    --ink:#15181b; --ink-2:#454d55; --ink-3:#586069;
+    --amber:#8a5d00; --green:#17703f; --red:#b8341f;
+    --split:#b9c0c7; --hover:#cdd3d9; --shade:rgba(18,20,23,.18);
+    color-scheme:light;
+  }
+  * { box-sizing:border-box; }
+  html { background:var(--ground); scrollbar-color:var(--tile-hi) var(--ground); }
+  body { margin:0; color:var(--ink); font:400 .9375rem/1.5 var(--sans); font-variant-numeric:tabular-nums; }
+  ::selection { background:var(--amber); color:#121417; }
+  :focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
+  button, input, select { font:inherit; color:inherit; }
+  .sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+  .caps { font-family:var(--board); font-stretch:semi-condensed; text-transform:uppercase; letter-spacing:.06em; }
+
+  header { border-bottom:1px solid var(--line); background:var(--panel); }
+  .bar { max-width:120rem; margin:0 auto; padding:.9rem 1.5rem; display:flex; align-items:center; gap:1.5rem; flex-wrap:wrap; }
+  .mark { margin:0; font:600 1.5rem/1.1 var(--board); font-stretch:semi-condensed; letter-spacing:.01em; }
+  .mark span { margin-left:.75rem; font-size:.8125rem; font-weight:600; letter-spacing:.1em; text-transform:uppercase; color:var(--ink-2); }
+  .tally { margin-left:auto; display:flex; gap:1.25rem; }
+  .tally div { display:grid; justify-items:end; gap:.2rem; }
+  .tally span { font-size:.72rem; color:var(--ink-2); }
+
+  .flap { display:inline-grid; place-items:center; min-width:5.6rem; padding:.28rem .55rem; border-radius:3px;
+          background:linear-gradient(var(--tile) 0 calc(50% - .5px), var(--split) calc(50% - .5px) calc(50% + .5px), var(--tile) calc(50% + .5px));
+          font:600 .8125rem/1.2 var(--board); font-stretch:semi-condensed; letter-spacing:.08em; text-transform:uppercase;
+          color:var(--ink-2); white-space:nowrap; }
+  .flap.num { min-width:3.4rem; padding:.35rem .6rem; font-size:1.625rem; line-height:1.1; color:var(--ink); }
+  .flap[data-s=wait] { color:var(--amber); }
+  .flap[data-s=ok] { color:var(--green); }
+  .flap[data-s=bad] { color:var(--red); }
+  .flap[data-s=done] { color:var(--panel); background:var(--green); }
+
+  .theme { position:relative; display:grid; grid-template-columns:1fr 1fr; place-items:center; width:3.75rem; height:2rem; padding:0;
+           border:1px solid var(--line-2); border-radius:4px; background:var(--tile); color:var(--ink-3); cursor:pointer; }
+  .theme:hover { border-color:color-mix(in srgb, var(--amber) 55%, transparent); }
+  .theme::before { content:""; position:absolute; top:2px; bottom:2px; left:2px; width:calc(50% - 2px); border-radius:3px;
+                   background:var(--panel); box-shadow:0 1px 3px var(--shade); transition:transform .28s cubic-bezier(.34,1.45,.5,1); }
+  [data-theme=light] .theme::before { transform:translateX(100%); }
+  .theme svg { position:relative; width:1rem; height:1rem; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+  [data-theme=dark] .theme .moon, [data-theme=light] .theme .sun { color:var(--amber); transform:rotate(-12deg); }
+
+  main { max-width:120rem; margin:0 auto; padding:1.25rem 1.5rem 4rem; display:grid; gap:1rem; }
+  .view { display:grid; gap:1rem; } .view[hidden] { display:none; }
+  .tabs { display:flex; gap:.25rem; border-bottom:1px solid var(--line); }
+  .tabs button { margin-bottom:-1px; padding:.55rem 1rem; border:0; border-bottom:2px solid transparent; background:none; cursor:pointer;
+                 color:var(--ink-2); font:600 .8125rem/1 var(--board); font-stretch:semi-condensed; letter-spacing:.08em; text-transform:uppercase; }
+  .tabs button:hover { color:var(--ink); }
+  .tabs button[aria-selected=true] { color:var(--ink); border-bottom-color:var(--amber); }
+  .pager { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
+  .pager p { margin:0 auto 0 0; color:var(--ink-2); font-size:.85rem; }
+  .filters { display:flex; gap:.5rem; flex-wrap:wrap; }
+  .fld { padding:.42rem .6rem; border:1px solid var(--line-2); border-radius:4px; background:var(--ground); font-size:.85rem; }
+  .fld:focus { border-color:var(--amber); outline:none; }
+  input.fld { min-width:16rem; }
+  .btn { display:inline-block; color:var(--ink); text-decoration:none; padding:.42rem .85rem; border:1px solid var(--line-2); border-radius:4px;
+         background:var(--tile-hi); cursor:pointer; font-size:.85rem; font-weight:600; transition:background-color .15s var(--out), transform .1s var(--out); }
+  .btn:hover { background:var(--hover); } .btn:active { transform:scale(.97); }
+  .btn:disabled { opacity:.6; cursor:default; }
+  .btn.sm { padding:.2rem .55rem; font-size:.8rem; }
+
+  .board { container-type:inline-size; overflow-x:auto; padding:.25rem .5rem .5rem; border:1px solid var(--line); border-radius:6px; background:var(--panel); }
+  table { width:100%; border-collapse:collapse; }
+  .board > table { min-width:62rem; table-layout:fixed; }
+  thead th { position:sticky; top:0; z-index:1; background:var(--panel); padding:.65rem .75rem; text-align:left; white-space:nowrap;
+             border-bottom:1px solid var(--line-2); font:600 .72rem/1 var(--board); font-stretch:semi-condensed;
+             letter-spacing:.09em; text-transform:uppercase; color:var(--ink-3); }
+  th.r, td.r { text-align:right; }
+  th.w-id { width:4.5rem; } th.w-dt { width:9rem; } th.w-box { width:11rem; } th.w-from { width:15rem; } th.w-cat { width:10rem; }
+  th.w-st { width:8rem; } th.w-dk { width:10.5rem; } th.w-n { width:4.5rem; } th.w-res { width:20rem; }
+  tr.row > td { padding:.55rem .75rem; border-bottom:1px solid var(--line); white-space:nowrap; vertical-align:middle; overflow:hidden; text-overflow:ellipsis; }
+  tr.row.click { cursor:pointer; }
+  tr.row:hover > td { background:color-mix(in srgb, var(--ink) 4%, transparent); }
+  tr.row.open > td { background:var(--tile-hi); border-bottom-color:transparent; }
+  td.no, td.dim { color:var(--ink-3); } td.no { font-family:var(--board); }
+  td.subj { font-weight:600; }
+  .code { font-family:var(--board); font-stretch:semi-condensed; letter-spacing:.03em; }
+  tr.msg td { padding:1rem .75rem .5rem; color:var(--ink-2); text-align:center; }
+
+  tr.sheet > td { padding:0; border-bottom:1px solid var(--line-2); background:var(--tile); }
+  .sheet-in { position:sticky; left:0; width:100cqi; padding:1.25rem 1.5rem 1.5rem; white-space:normal; }
+  h3 { margin:1.25rem 0 .5rem; font:600 .75rem/1 var(--board); font-stretch:semi-condensed; letter-spacing:.09em; text-transform:uppercase; color:var(--ink-3); }
+  .sheet-in > h3:first-child { margin-top:0; }
+  .block { display:grid; grid-template-columns:repeat(auto-fill, minmax(13rem, 1fr)); border:1px solid var(--line); border-radius:4px; background:var(--panel); overflow:hidden; }
+  .block div { padding:.5rem .7rem; border-right:1px solid var(--line); border-bottom:1px solid var(--line); margin:0 -1px -1px 0; overflow-wrap:anywhere; }
+  .block span { display:block; font-size:.72rem; color:var(--ink-3); }
+  .block b { font-weight:600; }
+  .block .bad { background:color-mix(in srgb, var(--red) 9%, transparent); }
+  .grid { border:1px solid var(--line); border-radius:4px; overflow:auto; background:var(--panel); }
+  .grid table { font-size:.8125rem; }
+  .grid th { padding:.45rem .6rem; text-align:left; white-space:nowrap; background:var(--plate); color:var(--ink-3);
+             font:600 .7rem/1 var(--board); font-stretch:semi-condensed; letter-spacing:.08em; text-transform:uppercase; }
+  .grid td { padding:.45rem .6rem; border-top:1px solid var(--line); vertical-align:top; overflow-wrap:anywhere; }
+  .grid td.n { text-align:right; white-space:nowrap; }
+  pre { margin:0; padding:.75rem; max-height:28rem; overflow:auto; border:1px solid var(--line); border-radius:4px; background:var(--panel);
+        font:.8125rem/1.5 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; }
+  .info { padding:.6rem .75rem; border:1px solid var(--line); border-radius:4px; color:var(--ink-2); background:var(--panel); }
+  .nil { color:var(--ink-3); font-style:italic; }
+  details summary { cursor:pointer; color:var(--ink-2); font-size:.85rem; margin:.25rem 0; }
+
+  @media (min-width:70.01rem) { .board { overflow-x:visible; } }
+  @media (max-width:48rem) {
+    .bar, main { padding-left:1rem; padding-right:1rem; }
+    .tally { margin-left:0; }
+    .board { padding:.25rem; } .board > table { min-width:0; }
+    .hide-s { display:none; }
+    tr.row > td, thead th { padding-left:.4rem; padding-right:.4rem; }
+    input.fld { min-width:0; flex:1; }
+    .sheet-in { padding:1rem; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration:.01ms !important; transition-duration:.01ms !important; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1 class="mark">Email engine <span>Laser Power &amp; Infra</span></h1>
+    <div class="tally" aria-label="Totals">
+      <div><span class="caps">Mails shown</span><span class="flap num" id="n-mails">–</span></div>
+      <div><span class="caps">Sent notes</span><span class="flap num" id="n-sent">–</span></div>
+    </div>
+    <button class="theme" type="button" id="theme" role="switch" aria-label="Light theme">
+      <svg class="moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.6 10.1A5.8 5.8 0 0 1 5.9 2.4a5.8 5.8 0 1 0 7.7 7.7z"/></svg>
+      <svg class="sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.9"/><path d="M8 1.2v1.5M8 13.3v1.5M1.2 8h1.5M13.3 8h1.5M3.2 3.2l1.1 1.1M11.7 11.7l1.1 1.1M3.2 12.8l1.1-1.1M11.7 4.3l1.1-1.1"/></svg>
+    </button>
+  </div>
+</header>
+
+<main>
+  <div class="tabs" role="tablist" aria-label="Tables">
+    <button type="button" role="tab" id="t-mails" aria-selected="true" aria-controls="mails">Mails</button>
+    <button type="button" role="tab" id="t-sent" aria-selected="false" aria-controls="sent">Sent to API</button>
+    <button type="button" role="tab" id="t-folders" aria-selected="false" aria-controls="folders">Folders</button>
+  </div>
+
+  <section class="view" id="mails" role="tabpanel" aria-labelledby="t-mails">
+    <form class="filters" id="filters" role="search">
+      <label class="sr" for="f-box">Mailbox</label><select class="fld" id="f-box"><option value="">All mailboxes</option></select>
+      <label class="sr" for="f-cat">Category</label><select class="fld" id="f-cat"><option value="">All categories</option></select>
+      <label class="sr" for="f-q">Search subject or sender</label><input class="fld" id="f-q" type="search" placeholder="Search subject or sender">
+      <button class="btn" type="submit">Search</button>
+    </form>
+    <div class="pager"><p id="m-info" aria-live="polite"></p>
+      <button class="btn" type="button" id="m-prev">Previous</button><button class="btn" type="button" id="m-next">Next</button></div>
+    <div class="board" id="m-board">
+      <table>
+        <thead><tr>
+          <th scope="col" class="w-id">No.</th><th scope="col" class="w-dt">Received</th><th scope="col" class="w-box hide-s">Mailbox</th>
+          <th scope="col" class="w-from hide-s">From</th><th scope="col">Subject</th><th scope="col" class="w-cat hide-s">Category</th>
+          <th scope="col" class="w-st">Status</th><th scope="col" class="w-dk hide-s">Docket</th><th scope="col" class="w-n r hide-s">Files</th>
+        </tr></thead>
+        <tbody id="m-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="view" id="sent" role="tabpanel" aria-labelledby="t-sent" hidden>
+    <div class="pager"><p id="s-info" aria-live="polite"></p>
+      <button class="btn" type="button" id="s-prev">Previous</button><button class="btn" type="button" id="s-next">Next</button></div>
+    <div class="board" id="s-board">
+      <table>
+        <thead><tr>
+          <th scope="col" class="w-dt">At</th><th scope="col" class="w-box hide-s">Mailbox</th><th scope="col" class="w-n r hide-s">Mail no.</th>
+          <th scope="col">Subject</th><th scope="col" class="w-res">Result</th><th scope="col" class="w-n r hide-s">Tries</th><th scope="col" class="w-n r hide-s">Size</th>
+        </tr></thead>
+        <tbody id="s-rows"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="view" id="folders" role="tabpanel" aria-labelledby="t-folders" hidden>
+    <div class="pager"><p id="f-info" aria-live="polite">Where each folder was read up to: mails above the last number are new.</p></div>
+    <div class="board" id="f-board">
+      <table>
+        <thead><tr><th scope="col">Mailbox</th><th scope="col">Folder</th><th scope="col" class="r">Folder id (UIDVALIDITY)</th><th scope="col" class="r">Last mail no. read</th></tr></thead>
+        <tbody id="f-rows"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const nil = (v) => v === null || v === undefined || v === "" ? '<span class="nil">none</span>' : esc(v);
+const short = (box) => esc(String(box || "").split("@")[0]);
+const size = (n) => n == null ? "" : n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} KB` : `${(n / 1e6).toFixed(1)} MB`;
+const span = (board) => board.querySelectorAll("thead th").length;
+// Only a real web address becomes a link; anything else from a mail stays text.
+const link = (url, text) => /^https:\/\//.test(url || "") ? `<a class="btn sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(text)}</a>` : "";
+
+async function get(url) {
+  // location.origin has no "user:password@", which fetch refuses when the page was opened with one in its address
+  const res = await fetch(location.origin + url, { cache: "no-store" });
+  const j = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(j.error || `the engine answered ${res.status}`);
+  return j;
+}
+function pager(prefix, page, total, size, word) {
+  const pages = Math.max(1, Math.ceil(total / size));
+  $(`#${prefix}-info`).textContent = `${total} ${word}${total === 1 ? "" : "s"}, page ${page + 1} of ${pages}`;
+  $(`#${prefix}-prev`).disabled = page <= 0; $(`#${prefix}-next`).disabled = page + 1 >= pages;
+  return pages;
+}
+const PAGE = 50;
+
+// ---------- Mails ----------
+const STATUS = { pending: ["wait", "Pending"], analysed: ["ok", "Analysed"], saved: ["ok", "Saved"], failed: ["bad", "Failed"] };
+const mails = { page: 0, open: null, filled: false };
+const mrows = $("#m-rows"), mboard = $("#m-board");
+
+function fill(select, values, keep) {
+  for (const v of values) select.add(new Option(v, v));
+  select.value = keep;
+}
+async function loadMails(page = mails.page) {
+  const q = new URLSearchParams({ page, mailbox: $("#f-box").value, category: $("#f-cat").value, q: $("#f-q").value.trim() });
+  $("#m-info").textContent = "Loading mails...";
+  let j;
+  try { j = await get(`/api/ui/emails?${q}`); } catch (e) { $("#m-info").textContent = `Could not load the mails: ${e.message}`; return; }
+  if (!mails.filled) { fill($("#f-box"), j.mailboxes, ""); fill($("#f-cat"), j.categories, ""); mails.filled = true; }
+  const pages = pager("m", page, j.total, PAGE, "mail");
+  if (page >= pages && page > 0) return loadMails(pages - 1);
+  mails.page = page; mails.open = null;
+  $("#n-mails").textContent = j.total;
+  mrows.innerHTML = j.rows.length ? "" : `<tr class="msg"><td colspan="${span(mboard)}">No mails match.</td></tr>`;
+  for (const m of j.rows) {
+    const [s, t] = STATUS[m.status] || ["wait", m.status];
+    const tr = document.createElement("tr");
+    tr.className = "row click"; tr.tabIndex = 0; tr.setAttribute("aria-expanded", "false");
+    tr.innerHTML = `<td class="no">${esc(m.id)}</td><td class="dim">${esc(m.sent || "")}</td>
+      <td class="hide-s" title="${esc(m.mailbox)}">${short(m.mailbox)}</td><td class="hide-s" title="${esc(m.sender)}">${esc(m.sender)}</td>
+      <td class="subj" title="${esc(m.subject)}">${esc(m.subject || "(no subject)")}</td><td class="hide-s code">${esc(m.category || "")}</td>
+      <td><span class="flap" data-s="${s}">${esc(t)}</span></td><td class="hide-s code">${esc(m.docket_no || "")}</td><td class="r hide-s">${esc(m.files)}</td>`;
+    tr.onclick = () => toggle(m.id, tr);
+    tr.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(m.id, tr); } };
+    mrows.append(tr);
+  }
+}
+
+async function toggle(id, tr) {
+  const was = mails.open;
+  if (was) { was.tr.classList.remove("open"); was.tr.setAttribute("aria-expanded", "false"); was.sheet.remove(); mails.open = null; }
+  if (was && was.tr === tr) return;
+  const sheet = document.createElement("tr");
+  sheet.className = "sheet";
+  sheet.innerHTML = `<td colspan="${span(mboard)}"><div class="sheet-in"><div class="info">Loading mail ${esc(id)}...</div></div></td>`;
+  tr.after(sheet); tr.classList.add("open"); tr.setAttribute("aria-expanded", "true");
+  mails.open = { tr, sheet };
+  try { sheet.querySelector(".sheet-in").innerHTML = detail(await get(`/api/ui/email/${id}`)); }
+  catch (e) { sheet.querySelector(".sheet-in").innerHTML = `<div class="info">Could not load mail ${esc(id)}: ${esc(e.message)}</div>`; }
+}
+
+function block(fields) {
+  return `<div class="block">${fields.map(([k, v, bad]) => `<div${bad ? ' class="bad"' : ""}><span>${esc(k)}</span><b>${nil(v)}</b></div>`).join("")}</div>`;
+}
+function json(v) { return v == null ? '<div class="info">none</div>' : `<pre>${esc(JSON.stringify(v, null, 2))}</pre>`; }
+function detail(m) {
+  const files = m.files.length ? `<div class="grid"><table><tr><th>File</th><th>Kind</th><th>Size</th><th>On Drive</th></tr>${m.files.map(f =>
+      `<tr><td>${esc(f.name || "(no name)")}${f.inline ? ' <span class="nil">(inside the body)</span>' : ""}</td><td class="code">${esc(f.kind)}</td>
+       <td class="n">${size(f.size)}</td><td>${link(f.drive_link, "Open") || '<span class="nil">kept in the database</span>'}</td></tr>`).join("")}</table></div>`
+    : '<div class="info">No files kept for this mail.</div>';
+  return `<h3>Mail ${esc(m.id)}</h3>${block([
+      ["From", m.sender], ["Subject", m.subject], ["Mailbox", m.mailbox], ["Folder", m.folder], ["Received", m.sent], ["Saved", m.saved],
+      ["Category", m.category], ["Status", m.status], ["Thread id", m.thread_id], ["A reply to", m.in_reply_to], ["WhatsApp told", m.notified],
+      ["Docket", m.docket_no], ["Write state", m.write_state], ["Write note", m.write_note, !!m.write_note], ["Error", m.error, !!m.error],
+      ["Files not read", (m.files_not_read || []).join(", "), !!(m.files_not_read || []).length], ["Model", m.model]])}
+    <h3>Files</h3>${files}
+    <h3>Mail text</h3>${m.body_text ? `<pre>${esc(m.body_text)}</pre>` : '<div class="info">This mail has no plain text part.</div>'}
+    <h3>Register row it proposed</h3>${json(m.entry_proposed)}
+    <details><summary>Full analysis</summary>${json(m.analysis)}</details>`;
+}
+
+$("#filters").onsubmit = (e) => { e.preventDefault(); loadMails(0); };
+$("#f-box").onchange = $("#f-cat").onchange = () => loadMails(0);
+$("#m-prev").onclick = () => loadMails(mails.page - 1);
+$("#m-next").onclick = () => loadMails(mails.page + 1);
+
+// ---------- Sent to API ----------
+const sent = { page: 0 };
+async function loadSent(page = sent.page) {
+  $("#s-info").textContent = "Loading...";
+  let j;
+  try { j = await get(`/api/ui/relayed?page=${page}`); } catch (e) { $("#s-info").textContent = `Could not load the notes: ${e.message}`; return; }
+  const pages = pager("s", page, j.total, PAGE, "sent mail note");
+  if (page >= pages && page > 0) return loadSent(pages - 1);
+  sent.page = page;
+  $("#n-sent").textContent = j.total;
+  const board = $("#s-board"), rows = $("#s-rows");
+  rows.innerHTML = j.rows.length ? "" : `<tr class="msg"><td colspan="${span(board)}">No sent mails yet.</td></tr>`;
+  for (const r of j.rows) {
+    const s = r.result === "sent" ? "done" : r.result ? "bad" : "wait";
+    const tr = document.createElement("tr");
+    tr.className = "row";
+    tr.innerHTML = `<td class="dim">${esc(r.at)}</td><td class="hide-s" title="${esc(r.mailbox)}">${short(r.mailbox)}</td><td class="r hide-s no">${esc(r.uid)}</td>
+      <td class="subj" title="${esc(r.subject)}">${esc(r.subject || "")}</td>
+      <td title="${esc(r.result || "not sent yet")}"><span class="flap" data-s="${s}">${s === "done" ? "Sent" : s === "bad" ? "Not sent" : "Waiting"}</span>
+        ${s === "bad" ? `<span class="dim"> ${esc(r.result)}</span>` : ""}</td>
+      <td class="r hide-s">${esc(r.tries)}</td><td class="r hide-s">${size(r.size_bytes)}</td>`;
+    rows.append(tr);
+  }
+}
+$("#s-prev").onclick = () => loadSent(sent.page - 1);
+$("#s-next").onclick = () => loadSent(sent.page + 1);
+
+// ---------- Folders ----------
+async function loadFolders() {
+  const board = $("#f-board"), rows = $("#f-rows");
+  let list;
+  try { list = await get("/api/ui/folders"); } catch (e) { rows.innerHTML = `<tr class="msg"><td colspan="${span(board)}">Could not load: ${esc(e.message)}</td></tr>`; return; }
+  rows.innerHTML = list.length ? list.map(f => `<tr class="row"><td>${esc(f.mailbox)}</td><td class="code">${esc(f.folder)}</td>
+    <td class="r dim">${esc(f.uidvalidity)}</td><td class="r no">${esc(f.last_uid)}</td></tr>`).join("")
+    : `<tr class="msg"><td colspan="${span(board)}">No folder read yet.</td></tr>`;
+}
+
+// ---------- tabs and theme ----------
+const VIEWS = { mails: loadMails, sent: loadSent, folders: loadFolders };
+function view(name) {
+  for (const v of Object.keys(VIEWS)) { $(`#${v}`).hidden = v !== name; $(`#t-${v}`).setAttribute("aria-selected", v === name); }
+  VIEWS[name]();  // every time, so mails saved since show up
+}
+for (const v of Object.keys(VIEWS)) $(`#t-${v}`).onclick = () => view(v);
+
+const themeBtn = $("#theme"), root = document.documentElement;
+const paintTheme = () => { const light = root.dataset.theme === "light";
+  themeBtn.setAttribute("aria-checked", light); themeBtn.title = light ? "Switch to dark theme" : "Switch to light theme"; };
+themeBtn.onclick = () => { const t = root.dataset.theme === "light" ? "dark" : "light"; localStorage.setItem("theme", t); root.dataset.theme = t; paintTheme(); };
+paintTheme();
+loadMails(0);
+loadSent(0);
+</script>
+</body>
+</html>

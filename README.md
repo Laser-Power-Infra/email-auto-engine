@@ -54,7 +54,18 @@ Prints one line per mailbox, for example `login OK, Gmail thread ids: yes, Trash
 
 ## 5. Look at the data
 
-Open the database of `DATABASE_URL` with any Postgres program. On the server:
+**The tables page.** A read-only web page, in the freight bill desk's look, with three tabs:
+- **Mails:** newest first, 50 per page, with a filter for mailbox and category and a search on subject or sender. Click a mail to see its text, its files with their Drive links, and the register row it proposed.
+- **Sent to API:** the `relayed` notes: what was sent, and the API's answer for what was not.
+- **Folders:** how far each folder was read.
+
+It never gives out the full original mail (`raw`) or the mail's HTML, only the plain text.
+
+- **On the server:** `http://<server-IP>:4185/`, the same port as the GTP feed. It is on only when `UI_PASSWORD` is in `.env.production`. The browser asks for it once; any user name works.
+- **From a PC, without reading any mail:** set `UI_PASSWORD` in `.env`, run `iex "$run -p 4185:8080 rust:1 cargo run -- --ui"`, then open `http://localhost:4185/`.
+- **The password travels unencrypted** (plain HTTP) on the office network. Keep the port closed to the internet.
+
+Or open the database of `DATABASE_URL` with any Postgres program. On the server:
 
 ```
 docker exec -it postgres psql -U <user> -d email_engine
@@ -416,7 +427,8 @@ flowchart LR
 | `src/gmail/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table. |
 | `src/gmail/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
 | `src/gmail/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
-| `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. |
+| `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. It also serves the tables page, on the same port. |
+| `src/ui.rs`, `src/ui.html` | The tables page (section 5): read-only, behind `UI_PASSWORD`. |
 | **`src/laserpower/`: the Laser Power mailbox** | The work on the `flow = "laserpower"` mailboxes: saves the Inbox mails whose subject fits a category, and saves the mails in Sent that went to the `sent_to` addresses and gives each to the POST API (section 9). |
 | `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
 

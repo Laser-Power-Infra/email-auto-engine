@@ -5,6 +5,7 @@ mod fetch;
 mod gmail;
 mod laserpower;
 mod text;
+mod ui;
 
 use gmail::{analyse, feed};
 
@@ -67,6 +68,13 @@ fn main() -> ExitCode {
     // Only the write step, once: for the mails already in line. Reads and analyses no mail.
     if flag("--write") {
         return exit(write(&cfg, &mut None));
+    }
+    // Only the tables page (and the GTP feed): reads no mail and changes nothing, to look at the tables from any PC.
+    if flag("--ui") {
+        feed::start(cfg.smartsheet.as_ref());
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
     }
     if let Some(folder) = cfg.drive.as_ref().map(|drive| drive.folder.as_str()) {
         if let Err(e) = drive::start(folder) {

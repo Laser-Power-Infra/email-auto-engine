@@ -390,6 +390,60 @@ pub fn usage_last_day(db: &mut Client) -> Result<Vec<String>> {
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
+// The page (src/ui.rs) reads only, and Postgres builds each answer as JSON text. `raw` and `body_html` never leave.
+pub const UI_PAGE: i64 = 50;
+const OFFICE_TIME: &str = "'YYYY-MM-DD HH24:MI'";
+
+/// One page of mails, newest first, with the filters' choices: {total, rows, mailboxes, categories}.
+pub fn ui_emails(db: &mut Client, page: i64, mailbox: Option<&str>, category: Option<&str>, search: Option<&str>) -> Result<String> {
+    let sql = format!(
+        "WITH f AS (SELECT * FROM emails e WHERE ($1::text IS NULL OR e.mailbox = $1) AND ($2::text IS NULL OR e.category = $2)
+                AND ($3::text IS NULL OR e.subject ILIKE '%' || $3 || '%' OR e.sender ILIKE '%' || $3 || '%'))
+         SELECT json_build_object(
+           'total', (SELECT count(*) FROM f),
+           'rows', coalesce((SELECT json_agg(r) FROM (
+               SELECT f.id, to_char(f.sent_at AT TIME ZONE 'Asia/Kolkata', {OFFICE_TIME}) AS sent, f.mailbox, f.sender, f.subject,
+                      f.category, f.status, f.docket_no, f.write_state,
+                      (SELECT count(*) FROM attachments a WHERE a.email_id = f.id) AS files
+               FROM f ORDER BY f.id DESC LIMIT {UI_PAGE} OFFSET $4) r), '[]'),
+           'mailboxes', (SELECT coalesce(json_agg(DISTINCT mailbox ORDER BY mailbox), '[]') FROM emails),
+           'categories', (SELECT coalesce(json_agg(DISTINCT category ORDER BY category), '[]') FROM emails WHERE category IS NOT NULL))::text"
+    );
+    Ok(db.query_one(&sql, &[&mailbox, &category, &search, &(page * UI_PAGE)])?.get(0))
+}
+
+/// One mail with its files (Drive links), its analysis and its register row; None when there is no such mail.
+pub fn ui_email(db: &mut Client, id: i64) -> Result<Option<String>> {
+    let sql = format!(
+        "SELECT json_build_object('id', e.id, 'mailbox', e.mailbox, 'folder', e.folder, 'sender', e.sender, 'subject', e.subject,
+           'sent', to_char(e.sent_at AT TIME ZONE 'Asia/Kolkata', {OFFICE_TIME}), 'saved', to_char(e.created_at AT TIME ZONE 'Asia/Kolkata', {OFFICE_TIME}),
+           'category', e.category, 'status', e.status, 'thread_id', e.thread_id, 'message_id', e.message_id, 'in_reply_to', e.in_reply_to,
+           'body_text', left(e.body_text, 50000), 'analysis', e.analysis, 'entry_proposed', e.entry_proposed, 'error', e.error,
+           'files_not_read', e.files_not_read, 'model', e.model, 'docket_no', e.docket_no, 'write_state', e.write_state,
+           'write_note', e.write_note, 'notified', to_char(e.notified_at AT TIME ZONE 'Asia/Kolkata', {OFFICE_TIME}),
+           'files', coalesce((SELECT json_agg(json_build_object('name', a.filename, 'kind', a.kind, 'type', a.content_type, 'size', a.size_bytes,
+                     'inline', a.is_inline, 'drive_link', a.drive_link) ORDER BY a.id) FROM attachments a WHERE a.email_id = e.id), '[]'))::text
+         FROM emails e WHERE e.id = $1"
+    );
+    Ok(db.query_opt(&sql, &[&id])?.map(|row| row.get(0)))
+}
+
+/// One page of the Sent step's notes, newest first: {total, rows}.
+pub fn ui_relayed(db: &mut Client, page: i64) -> Result<String> {
+    let sql = format!(
+        "SELECT json_build_object('total', (SELECT count(*) FROM relayed), 'rows', coalesce((SELECT json_agg(r) FROM (
+           SELECT mailbox, folder, uid, subject, result, tries, size_bytes, to_char(at AT TIME ZONE 'Asia/Kolkata', {OFFICE_TIME}) AS at
+           FROM relayed ORDER BY relayed.at DESC LIMIT {UI_PAGE} OFFSET $1) r), '[]'))::text"
+    );
+    Ok(db.query_one(&sql, &[&(page * UI_PAGE)])?.get(0))
+}
+
+/// Where each folder was read up to.
+pub fn ui_folders(db: &mut Client) -> Result<String> {
+    let sql = "SELECT coalesce(json_agg(f ORDER BY f.mailbox, f.folder), '[]')::text FROM (SELECT mailbox, folder, uidvalidity, last_uid FROM folder_state) f";
+    Ok(db.query_one(sql, &[])?.get(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +573,31 @@ mod tests {
         assert_eq!(last_uid(&mut db, "test@local", "INBOX", 8).unwrap(), None);
 
         db.batch_execute(clear).unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs a database: set DATABASE_URL and run with --include-ignored"]
+    fn tables_page_reads_without_the_raw_mail() {
+        // Only reads, so it can run on the real database.
+        let mut db = open(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+        let page: serde_json::Value = serde_json::from_str(&ui_emails(&mut db, 0, None, None, None).unwrap()).unwrap();
+        let rows = page["rows"].as_array().unwrap();
+        assert!(page["total"].as_i64().unwrap() >= rows.len() as i64 && rows.len() <= UI_PAGE as usize);
+        assert!(page["mailboxes"].is_array() && page["categories"].is_array());
+        let id = rows.first().map(|row| row["id"].as_i64().unwrap()).unwrap_or(0);
+        let mail = ui_email(&mut db, id).unwrap();
+        if let Some(mail) = &mail {
+            let mail: serde_json::Value = serde_json::from_str(mail).unwrap();
+            assert!(mail["files"].is_array() && mail.get("raw").is_none() && mail.get("body_html").is_none());
+        }
+        assert!(rows.iter().all(|row| row.get("raw").is_none() && row.get("body_html").is_none()));
+        // A filter that matches nothing, with characters that would break pasted SQL.
+        let none: serde_json::Value = serde_json::from_str(&ui_emails(&mut db, 0, Some("nobody'; --"), None, Some("%'\"")).unwrap()).unwrap();
+        assert_eq!((none["total"].as_i64(), none["rows"].as_array().map(Vec::len)), (Some(0), Some(0)));
+        assert!(ui_email(&mut db, -1).unwrap().is_none());
+        let sent: serde_json::Value = serde_json::from_str(&ui_relayed(&mut db, 0).unwrap()).unwrap();
+        assert!(sent["rows"].is_array());
+        assert!(serde_json::from_str::<serde_json::Value>(&ui_folders(&mut db).unwrap()).unwrap().is_array());
     }
 
     #[test]
