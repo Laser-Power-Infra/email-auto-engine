@@ -101,9 +101,18 @@
   tr.msg td { padding:1rem .75rem .5rem; color:var(--ink-2); text-align:center; }
 
   tr.sheet > td { padding:0; border-bottom:1px solid var(--line-2); background:var(--tile); }
-  .sheet-in { position:sticky; left:0; width:100cqi; padding:1.25rem 1.5rem 1.5rem; white-space:normal; }
+  /* mail on the left, the file it opens on the right, as the freight bill desk shows its scan */
+  .sheet-in { position:sticky; left:0; width:100cqi; display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.1fr); gap:1.5rem;
+              padding:1.25rem 1.5rem 1.5rem; white-space:normal; }
+  .sheet-in > .info:only-child { grid-column:1 / -1; }
+  .plate { position:sticky; top:1rem; align-self:start; padding:.5rem; border-radius:4px; background:var(--plate); border:1px solid var(--line); }
+  .plate p { display:flex; align-items:center; gap:.5rem; margin:0 0 .5rem; font-size:.85rem; color:var(--ink-2); overflow-wrap:anywhere; }
+  .plate p b { flex:1; color:var(--ink); }
+  .plate iframe { display:block; width:100%; height:calc(100vh - 6rem); min-height:32rem; border:0; border-radius:2px; background:var(--tile-hi); }
+  .plate .info:empty { display:none; }
+  .grid tr.on td { background:color-mix(in srgb, var(--amber) 12%, transparent); }
   h3 { margin:1.25rem 0 .5rem; font:600 .75rem/1 var(--board); font-stretch:semi-condensed; letter-spacing:.09em; text-transform:uppercase; color:var(--ink-3); }
-  .sheet-in > h3:first-child { margin-top:0; }
+  .sheet-in h3:first-child { margin-top:0; }
   .block { display:grid; grid-template-columns:repeat(auto-fill, minmax(13rem, 1fr)); border:1px solid var(--line); border-radius:4px; background:var(--panel); overflow:hidden; }
   .block div { padding:.5rem .7rem; border-right:1px solid var(--line); border-bottom:1px solid var(--line); margin:0 -1px -1px 0; overflow-wrap:anywhere; }
   .block span { display:block; font-size:.72rem; color:var(--ink-3); }
@@ -122,6 +131,7 @@
   details summary { cursor:pointer; color:var(--ink-2); font-size:.85rem; margin:.25rem 0; }
 
   @media (min-width:70.01rem) { .board { overflow-x:visible; } }
+  @media (max-width:70rem) { .sheet-in { grid-template-columns:minmax(0,1fr); } .plate { position:static; } .plate iframe { height:80vh; } }
   @media (max-width:48rem) {
     .bar, main { padding-left:1rem; padding-right:1rem; }
     .tally { margin-left:0; }
@@ -270,8 +280,24 @@ async function toggle(id, tr) {
   sheet.innerHTML = `<td colspan="${span(mboard)}"><div class="sheet-in"><div class="info">Loading mail ${esc(id)}...</div></div></td>`;
   tr.after(sheet); tr.classList.add("open"); tr.setAttribute("aria-expanded", "true");
   mails.open = { tr, sheet };
-  try { sheet.querySelector(".sheet-in").innerHTML = detail(await get(`/api/ui/email/${id}`)); }
-  catch (e) { sheet.querySelector(".sheet-in").innerHTML = `<div class="info">Could not load mail ${esc(id)}: ${esc(e.message)}</div>`; }
+  const box = sheet.querySelector(".sheet-in");
+  try { box.innerHTML = detail(await get(`/api/ui/email/${id}`)); }
+  catch (e) { box.innerHTML = `<div class="info">Could not load mail ${esc(id)}: ${esc(e.message)}</div>`; return; }
+  const buttons = [...box.querySelectorAll("button[data-view]")];
+  buttons.forEach(b => b.onclick = () => show(box, b));
+  if (buttons.length) show(box, buttons[0]);  // the first file is on the right straight away
+}
+
+// Drive's /preview page can sit in a frame; its /view page refuses to. None for a link that is not a Drive file.
+function preview(url) {
+  const id = /^https:\/\/drive\.google\.com\/file\/d\/([\w-]+)/.exec(url || "");
+  return id ? `https://drive.google.com/file/d/${id[1]}/preview` : null;
+}
+function show(box, button) {
+  box.querySelectorAll(".grid tr.on").forEach(tr => tr.classList.remove("on"));
+  button.closest("tr").classList.add("on");
+  box.querySelector(".plate").innerHTML = `<p><b>${esc(button.dataset.name)}</b>${link(button.dataset.link, "New tab")}</p>
+    <iframe src="${esc(button.dataset.view)}" title="${esc(button.dataset.name)}" allow="autoplay"></iframe>`;
 }
 
 function block(fields) {
@@ -281,9 +307,12 @@ function json(v) { return v == null ? '<div class="info">none</div>' : `<pre>${e
 function detail(m) {
   const files = m.files.length ? `<div class="grid"><table><tr><th>File</th><th>Kind</th><th>Size</th><th>On Drive</th></tr>${m.files.map(f =>
       `<tr><td>${esc(f.name || "(no name)")}${f.inline ? ' <span class="nil">(inside the body)</span>' : ""}</td><td class="code">${esc(f.kind)}</td>
-       <td class="n">${size(f.size)}</td><td>${link(f.drive_link, "Open") || '<span class="nil">kept in the database</span>'}</td></tr>`).join("")}</table></div>`
+       <td class="n">${size(f.size)}</td><td>${preview(f.drive_link)
+         ? `<button class="btn sm" type="button" data-view="${esc(preview(f.drive_link))}" data-link="${esc(f.drive_link)}" data-name="${esc(f.name || "(no name)")}">Open</button>`
+         : link(f.drive_link, "Open") || '<span class="nil">kept in the database</span>'}</td></tr>`).join("")}</table></div>`
     : '<div class="info">No files kept for this mail.</div>';
-  return `<h3>Mail ${esc(m.id)}</h3>${block([
+  const plate = `<div class="plate"><div class="info">${m.files.some(f => preview(f.drive_link)) ? "" : "No file of this mail is on Drive."}</div></div>`;
+  return `<div><h3>Mail ${esc(m.id)}</h3>${block([
       ["From", m.sender], ["Subject", m.subject], ["Mailbox", m.mailbox], ["Folder", m.folder], ["Received", m.sent], ["Saved", m.saved],
       ["Category", m.category], ["Status", m.status], ["Thread id", m.thread_id], ["A reply to", m.in_reply_to], ["WhatsApp told", m.notified],
       ["Docket", m.docket_no], ["Write state", m.write_state], ["Write note", m.write_note, !!m.write_note], ["Error", m.error, !!m.error],
@@ -291,7 +320,7 @@ function detail(m) {
     <h3>Files</h3>${files}
     <h3>Mail text</h3>${m.body_text ? `<pre>${esc(m.body_text)}</pre>` : '<div class="info">This mail has no plain text part.</div>'}
     <h3>Register row it proposed</h3>${json(m.entry_proposed)}
-    <details><summary>Full analysis</summary>${json(m.analysis)}</details>`;
+    <details><summary>Full analysis</summary>${json(m.analysis)}</details></div>${plate}`;
 }
 
 $("#filters").onsubmit = (e) => { e.preventDefault(); loadMails(0); };
