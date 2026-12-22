@@ -273,8 +273,10 @@ pub fn table_items(rows: &[Vec<String>]) -> Vec<Value> {
         let Some(qty) = column(header, &["qty", "quantity", "qnty"]) else { continue };
         // "Item Desc" wins over "Item"; and "Item Sno." or "Item Code" is a serial or code column, never the name.
         let serial = |cell: &str| cell.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric()).any(|word| ["sno", "sl", "sr", "no", "slno", "srno", "code"].contains(&word));
-        let name = column(header, &["desc", "particular", "specification"])
-            .or(header.iter().position(|cell| has(cell, &["material", "item", "product", "size"]) && !serial(cell)));
+        // "Specification" comes last: next to an "Item" column it holds a spec code ("TPU-D-ENG-EHV-10059 R1"), not the name.
+        let name = column(header, &["desc", "particular"])
+            .or(header.iter().position(|cell| has(cell, &["material", "item", "product", "size"]) && !serial(cell)))
+            .or(column(header, &["specification"]));
         let Some(name) = name.filter(|name| *name != qty) else { continue };
         // "Qty Unit" is the unit column when another column holds the quantity.
         let unit = (0..header.len()).find(|at| *at != qty && *at != name && has(&header[*at], &["uom", "unit"]) && !has(&header[*at], &["price", "rate"]));
@@ -545,6 +547,12 @@ mod tests {
             json!({"name": "1.1 KV cable 2cx6mm2 AL PVC.", "quantity": 0.5, "unit": "km", "unit_as_written": "Kilometre"}),
             json!({"name": "ACSR Dog", "quantity": 4.0, "unit": "other", "unit_as_written": "Nos"}),
         ]);
+        // An "Item" column and a "specification" column of spec codes (TPCODL): the item is the name; "Specification" alone still is.
+        let table = [["Sl.", "Item (as per TPCODL BoQ)", "TPCODL specification", "Qty (m)"], ["1", "33 kV, 3 core, 400 sq.mm cable", "TPU-D-ENG-EHV-10059 R1", "37,150"]];
+        let rows: Vec<Vec<String>> = table.iter().map(|row| row.iter().map(|cell| cell.to_string()).collect()).collect();
+        assert_eq!(table_items(&rows)[0]["name"], "33 kV, 3 core, 400 sq.mm cable");
+        let rows: Vec<Vec<String>> = [["Sl No", "Specification", "Qty"], ["1", "ACSR Panther", "5"]].iter().map(|row| row.iter().map(|cell| cell.to_string()).collect()).collect();
+        assert_eq!(table_items(&rows)[0]["name"], "ACSR Panther");
         // Only a serial column and a quantity: there is no name to give, so no items.
         let rows: Vec<Vec<String>> = [["Item No.", "Qty"], ["1", "5"]].iter().map(|row| row.iter().map(|cell| cell.to_string()).collect()).collect();
         assert!(table_items(&rows).is_empty());
