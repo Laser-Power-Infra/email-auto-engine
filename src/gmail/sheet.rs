@@ -237,7 +237,14 @@ pub fn print_name(subject: &str) -> String {
 
 /// A problem that keeps the register row out of the sheet: it waits for a person (HOLD).
 fn stops_the_row(problem: &str) -> bool {
-    problem.starts_with("party not in the list") || problem.starts_with("no reference number")
+    problem.starts_with("party not in the list") || problem.starts_with("no reference number") || problem.starts_with("same enquiry as mail")
+}
+
+/// Whether only the party keeps the row out (no repeat, no reminder): then the forwarder can be asked for it (party.rs).
+pub fn held_for_party(row: &Value) -> bool {
+    let problems: Vec<&str> = row["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    problems.iter().any(|p| p.starts_with("party not in the list"))
+        && problems.iter().all(|p| p.starts_with("party not in the list") || (!stops_the_row(p) && !p.starts_with("same thread as mail")))
 }
 
 /// Whether the write step may enter the row: no problem keeps it out, and it is not a later mail of a thread that

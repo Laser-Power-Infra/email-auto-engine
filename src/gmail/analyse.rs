@@ -6,6 +6,7 @@
 use crate::config::{Analysis, Smartsheet};
 use crate::db::{self, Pending};
 use crate::fetch::Attachment;
+use crate::gmail::repeat::{self, Verdict};
 use crate::gmail::rules::{self, Found};
 use crate::text;
 use base64::Engine;
@@ -212,14 +213,14 @@ pub fn read_response(response: &Value) -> std::result::Result<Value, String> {
     if answer.is_object() { Ok(answer) } else { Err("the answer is not a set of fields".into()) }
 }
 
-enum CallError {
+pub(crate) enum CallError {
     /// Something is wrong with this one mail (for example it is too long): its row is marked for a person.
     Mail(String),
     /// The key, the network or the service is the problem: mails that need the LLM wait for the next cycle.
     Service(String),
 }
 
-fn call(agent: &ureq::Agent, api_key: &str, model: &str, request: &Value) -> std::result::Result<Value, CallError> {
+pub(crate) fn call(agent: &ureq::Agent, api_key: &str, model: &str, request: &Value) -> std::result::Result<Value, CallError> {
     let mut call = agent
         .post(API_URL)
         .header("x-api-key", api_key)
@@ -286,6 +287,9 @@ fn fill(
     docs: &[Doc],
     wanted: &[&str],
     candidates: &[String],
+    // A colleague's request for an entry (rules::entry_request): the enquiry is in the files, so the first part of them
+    // goes with the body.
+    files_first: bool,
     ask: &mut dyn FnMut(&Value) -> std::result::Result<Value, CallError>,
 ) -> Filled {
     let files = files(docs);
@@ -295,7 +299,7 @@ fn fill(
         mail.subject.as_deref().unwrap_or("(no subject)"),
         mail.sent_local.as_deref().unwrap_or("unknown"),
     );
-    if !files.names.is_empty() {
+    if !files.names.is_empty() && !files_first {
         body += &format!("\nAttachments (their content is not given here): {}\n", files.names.join(", "));
     }
     if wanted.contains(&"party") {
@@ -307,6 +311,14 @@ fn fill(
     let mut pictures = files.pictures;
     let mut parts = text::Parts::new(files.texts);
     let (mut items, mut complete, mut sent) = (Vec::<Value>::new(), false, 0);
+    if files_first {
+        body += "\n\nThis is a colleague's own mail asking for a register entry. The customer is the organisation that issued \
+the attached tender or enquiry; read its party, contact and items from the attachment.\n";
+        for part in parts.next(PART_CHARS) {
+            sent += part.text.len();
+            body += &format!("\n<attachment name=\"{}\">\n{}</attachment>", part.name.replace('"', "'"), part.text);
+        }
+    }
     let mut stage_a = Some(body);
     loop {
         let (asked, content): (&[&str], Vec<Value>) = match stage_a.take() {
@@ -464,6 +476,14 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
 
         // What the rules got, and which fields are still open.
         let docs: Vec<Doc> = db::attachments(db, mail.id)?.into_iter().map(Doc::read).collect();
+        // A colleague's own mail asking for an entry, with the enquiry as a file (a portal tender's NIT PDF).
+        let mut files_first = false;
+        if kind.is_none() {
+            let files: Vec<&str> = docs.iter().filter_map(|doc| doc.text.as_ref()?.as_ref().ok()).map(String::as_str).collect();
+            if let Some((found, request)) = rules::entry_request(&mail, &files.join("\n"), &register.parties) {
+                (kind, answer, files_first) = (Some(found), request, true);
+            }
+        }
         let items = rules::items(mail.body_html.as_deref(), &docs);
         if !items.is_empty() {
             answer["items"] = items.into();
@@ -477,46 +497,44 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
             wanted.insert(0, "customer");
         }
 
+        // Every LLM call for this mail goes through `ask`, which keeps the money limit and counts what was used.
+        let (mut used, mut asked, mut model) = ([0.0; 4], 0, llm.map(|(cfg, _)| cfg.model.clone()).unwrap_or_default());
+        let mut ask = |request: &Value| {
+            let (cfg, api_key) = llm.ok_or_else(|| CallError::Mail("no [analysis] block".into()))?;
+            if let Some(limit) = cfg.daily_budget_usd.filter(|limit| spent >= *limit) {
+                return Err(CallError::Mail(format!("the money limit of ${limit:.2} a day was reached")));
+            }
+            let response = call(&agent, api_key, &cfg.model, request)?;
+            // A declined or cut-off answer is paid for too, so every response is counted.
+            asked += 1;
+            calls += 1;
+            spent += cost(cfg, &response["usage"]);
+            for ((sum, total), key) in used.iter_mut().zip(tokens.iter_mut()).zip(USAGE_KEYS) {
+                *sum += response["usage"][key].as_f64().unwrap_or(0.0);
+                *total += response["usage"][key].as_f64().unwrap_or(0.0);
+            }
+            if let Some(answered_by) = response["model"].as_str() {
+                model = answered_by.to_string();
+            }
+            Ok(response)
+        };
+
         // The LLM, when it is switched on, fills what it can of those fields.
         let mut filled = Filled::default();
-        let mut usage = None;
-        if let (Some((cfg, api_key)), false) = (llm, wanted.is_empty()) {
+        if let (Some((cfg, _)), false) = (llm, wanted.is_empty()) {
             if service_down.is_some() {
                 // Waiting for the LLM is not the mail's fault: it gets its try back.
                 db::tries(db, mail.id, -1)?;
                 continue;
             }
-            let (mut used, mut asked, mut model) = ([0.0; 4], 0, cfg.model.clone());
-            let mut ask = |request: &Value| {
-                if let Some(limit) = cfg.daily_budget_usd.filter(|limit| spent >= *limit) {
-                    return Err(CallError::Mail(format!("the money limit of ${limit:.2} a day was reached")));
-                }
-                let response = call(&agent, api_key, &cfg.model, request)?;
-                // A declined or cut-off answer is paid for too, so every response is counted.
-                asked += 1;
-                spent += cost(cfg, &response["usage"]);
-                for (sum, key) in used.iter_mut().zip(USAGE_KEYS) {
-                    *sum += response["usage"][key].as_f64().unwrap_or(0.0);
-                }
-                if let Some(answered_by) = response["model"].as_str() {
-                    model = answered_by.to_string();
-                }
-                Ok(response)
-            };
-            filled = fill(cfg, &mail, &docs, &wanted, &candidates, &mut ask);
-            calls += asked;
-            for (sum, one) in tokens.iter_mut().zip(used) {
-                *sum += one;
-            }
+            filled = fill(cfg, &mail, &docs, &wanted, &candidates, files_first, &mut ask);
             if let Some(e) = filled.service.take() {
                 // This mail and later ones that need the LLM stay waiting; mails the rules finish alone still go on.
                 service_down = Some(e);
                 db::tries(db, mail.id, -1)?;
                 continue;
             }
-            usage = (asked > 0).then(|| (usage_of(&used, asked).to_string(), model));
         }
-        let usage = usage.as_ref().map(|(usage, model)| (usage.as_str(), model.as_str()));
         let llm_items = filled.fields.contains_key("items");
         for (name, value) in std::mem::take(&mut filled.fields) {
             match name.as_str() {
@@ -539,7 +557,8 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
         let category = kind.as_ref().and_then(|kind| category(sheet, kind));
         let (Some(kind), Some(category)) = (kind, category) else {
             log_no_row(&mail);
-            db::save_analysis(db, mail.id, "other", &other, &filled.not_read, None, usage)?;
+            let usage = (asked > 0).then(|| (usage_of(&used, asked).to_string(), model));
+            db::save_analysis(db, mail.id, "other", &other, &filled.not_read, None, usage.as_ref().map(|(u, m)| (u.as_str(), m.as_str())))?;
             done += 1;
             continue;
         };
@@ -565,12 +584,64 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
         if let Some(earlier) = db::earlier_row(db, &mail)? {
             problems.push(format!("same thread as mail {earlier}, which already has a row").into());
         }
+
+        // The same enquiry again (another forward, the customer sending it twice) or a corrected one.
+        let mut verdict = Verdict::New;
+        let mut earlier = Vec::new();
+        if let Some(email) = row["enquiry"]["email"].as_str().filter(|email| email.contains('@')).map(String::from) {
+            earlier = db::earlier_enquiries(db, mail.id, &email)?;
+            let subject = row["enquiry"]["subject"].as_str().unwrap_or("").to_string();
+            let when = answer["entry"]["enquiry_datetime"].as_str().or(mail.sent_local.as_deref()).unwrap_or("").to_string();
+            if let Some(of) = repeat::exact(&subject, &when, &earlier) {
+                verdict = Verdict::Same { of, by_rule: true };
+            } else if let (Some((cfg, _)), false) = (llm, earlier.is_empty()) {
+                if service_down.is_some() {
+                    db::tries(db, mail.id, -1)?;
+                    continue;
+                }
+                match ask(&repeat::request(cfg, &subject, mail.body_text.as_deref().unwrap_or(""), &row["items"], &earlier)) {
+                    Ok(response) => match read_response(&response) {
+                        Ok(found) => verdict = repeat::verdict(&found, &earlier),
+                        Err(e) => println!("[mail {}] NOTE: could not compare it with the customer's earlier enquiries ({e}); taken as new", mail.id),
+                    },
+                    Err(CallError::Mail(e)) => println!("[mail {}] NOTE: could not compare it with the customer's earlier enquiries ({e}); taken as new", mail.id),
+                    Err(CallError::Service(e)) => {
+                        service_down = Some(e);
+                        db::tries(db, mail.id, -1)?;
+                        continue;
+                    }
+                }
+            }
+        }
+        let problems = row["problems"].as_array_mut().expect("proposed always writes the list");
+        let repeat_note = match &verdict {
+            Verdict::Same { of, by_rule } => {
+                let note = format!("same enquiry as mail {of} ({}), not entered again", repeat::name(&earlier, *of));
+                problems.push(note.clone().into());
+                Some((*of, true, format!("{note}{}", if *by_rule { "" } else { "; the LLM compared them" })))
+            }
+            Verdict::Correction(of) => {
+                let subject = row["enquiry"]["subject"].as_str().unwrap_or("").to_string();
+                row["enquiry"]["subject"] = format!("Correction of {}: {subject}", repeat::name(&earlier, *of)).into();
+                Some((*of, false, format!("correction of mail {of} ({})", repeat::name(&earlier, *of))))
+            }
+            Verdict::New => None,
+        };
+
         answer["category"] = category.as_str().into();
         answer["by"] = by.into();
-        db::save_analysis(db, mail.id, &category, &answer.to_string(), &filled.not_read, Some(&row.to_string()), usage)?;
+        let usage = (asked > 0).then(|| (usage_of(&used, asked).to_string(), model));
+        db::save_analysis(db, mail.id, &category, &answer.to_string(), &filled.not_read, Some(&row.to_string()), usage.as_ref().map(|(u, m)| (u.as_str(), m.as_str())))?;
+        if let Some((of, duplicate, note)) = &repeat_note {
+            db::mark_repeat(db, mail.id, *of, *duplicate, note)?;
+            println!("[mail {}] {note}", mail.id);
+        }
         // A WRITE row goes in line for the write step, which runs after this one in the same cycle.
         if sheet.write && crate::gmail::sheet::writable(&row) {
             db::queue_write(db, mail.id)?;
+        } else if sheet.write && sheet.ask_party_cc.is_some() && crate::gmail::sheet::held_for_party(&row) {
+            // The forwarder is asked for the party (party.rs); the row goes in once someone answers with it.
+            db::ask_party(db, mail.id)?;
         }
         // What goes into the two sheets, in their own column format.
         crate::gmail::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
@@ -704,7 +775,7 @@ mod tests {
             answers.next().expect("the LLM was asked more often than the test allows")
         };
         let candidates = ["ACME LTD".to_string()];
-        let filled = fill(cfg, &mail(Some("Please quote.\nRegards,\nA")), docs, wanted, &candidates, &mut ask);
+        let filled = fill(cfg, &mail(Some("Please quote.\nRegards,\nA")), docs, wanted, &candidates, false, &mut ask);
         (filled, requests)
     }
 
@@ -859,6 +930,9 @@ mod tests {
             item_sheet: None,
             write: false,
             form: None,
+            ask_party_cc: None,
+            ask_new_party_to: None,
+            new_party_via: Vec::new(),
         };
         assert_eq!(category(&sheet, "Laser Tender").as_deref(), Some("laser_tender"));
         // A type the settings do not list gets no row.

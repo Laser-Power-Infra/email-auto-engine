@@ -179,12 +179,13 @@ For each mail (`src/gmail/write.rs`):
 
 What is not written:
 
-- A **HOLD** row (no party from the dropdown, no reference number): it waits for a person, as before.
+- A **HOLD** row (no party from the dropdown, no reference number): it waits for a person, or with `ask_party_cc` the forwarder is asked (below).
 - A **later mail of a thread** that already has a row (a reminder).
+- The **same enquiry again**: `duplicate`, with `same_as` the first mail (below).
 - A row whose **Reference No is already in the register**: someone entered it by hand. It is noted `refused` with the Docket No found.
 - Mails analysed **before** `write = true`: they never come through that point again.
 
-Each stage is noted in `emails.write_state` (`waiting`, `submitted` with the form, `row`, `items`, `written`, `done`, or `refused`), with `docket_no`, `sheet_row_id` and `write_note`, so a stage that went through is never done twice. If Smartsheet cannot be reached, the mail waits and goes on from where it stopped in the next cycle.
+Each stage is noted in `emails.write_state` (`waiting`, `submitted` with the form, `row`, `items`, `written`, `done`, or `refused`; also `duplicate`, `ask_party` and `party_asked`), with `docket_no`, `sheet_row_id` and `write_note`, so a stage that went through is never done twice. If Smartsheet cannot be reached, the mail waits and goes on from where it stopped in the next cycle.
 
 ```sql
 SELECT id, write_state, docket_no, write_note, subject FROM emails WHERE write_state IS NOT NULL ORDER BY id DESC;
@@ -206,6 +207,36 @@ form = { url = "https://app.smartsheet.com/b/form/019763de06017a5e8d1903c7ea3485
 - Once Submit is clicked the mail is noted `submitted` and is never sent to the form again. If the row does not turn up within a minute it is noted `refused` ("check it by hand"), so a doubt never makes a second row.
 - A party the form's list does not have, an empty field, or a file the form will not take: `refused`, left for a person. A failed login or a changed page: nothing was submitted, the mail waits for the next cycle and the form filler's log says why.
 - Nobody sees the browser, so its log shows every step: the form opened, the login, each file attached, each field with what was typed, Submit, and what Smartsheet showed after it (or where it stopped). Read it with `docker compose logs -f email-form-filler`. The page after the last submit and after the last failure are kept as pictures: `docker cp email-form-filler:/tmp/last.png .` (or `/tmp/failed.png`).
+
+### The same enquiry twice, and corrections
+
+The same customer mail often reaches the entry mailbox twice: forwarded by two people, or sent again by the customer to other addresses. Each forward prints the customer's time in its own time zone (UTC or India), so the Reference No differs and the register check does not see it. Before a row is proposed (`src/gmail/repeat.rs`), the engine looks at the customer's other enquiries of the 3 days before:
+
+- **Same subject and the same moment** (same time, or exactly 5 h 30 m apart, 2 minutes either way): the same enquiry, no LLM needed.
+- **Otherwise** the LLM reads both mails (subject, start of the text, items) and answers *same*, *correction* or *new*.
+- *same*: the mail is noted `duplicate`, with `same_as` = the first mail, and is never written. Log: `[mail 1122] same enquiry as mail 1113 (ENQ-22583-25-26), not entered again`.
+- *correction* (changed quantities or items, "Corrected enquiry"): it is entered as a new docket, its subject starting with `Correction of ENQ-…:`, and `same_as` = the mail it corrects.
+- *new*: entered as usual. When unsure the LLM answers new: a missing entry costs more than a double one.
+
+### Party not in the list: ask on the mail
+
+With these lines in `[smartsheet]`, a row held only because its party is not in the Party Name list is not left silent (`src/gmail/party.rs`):
+
+```toml
+ask_party_cc     = "enquiry@laserpowerinfra.com"
+ask_new_party_to = "aniruddha@laserpowerinfra.com"
+new_party_via    = ["sales@laserpowerinfra.com", "info@laserpowerinfra.com"]
+```
+
+1. The engine answers on the mail's own thread, once ("Re: <subject>"), from the entry mailbox, in one of two ways:
+   - **Flow 1**, to the person who forwarded it, with `ask_party_cc` in Cc: "Dear Sir/Madam, Please arrange to open a party code for this trailing mail enquiry, as the party is not available in our system." Then the party as written, the email, the subject and the closest names of the list.
+   - **Flow 2**, when the forwarded chain holds a mail from one of `new_party_via` (a new party through a shared inbox): only to `ask_new_party_to`, no Cc: "Dear Sir, With reference to the trailing email enquiry, the party is currently not available in our system. However, as this is a new party, kindly allocate the enquiry to one of our account holders for further processing." He gives it to an account holder on that trail.
+
+   Under the text the trailing mail is quoted (its From, Date, Subject and text). The wordings are `ASK_FORWARDER` and `ASK_NEW_PARTY` at the top of `party.rs`. It is sent through Gmail's SMTP with the mailbox's app password (`password_env`), so nothing new goes in `.env`. Log: `[mail 1123] asked puja.agarwal@laserpowerinfra.com (Cc enquiry@laserpowerinfra.com) to open the party, by a reply on the mail`. The mail is `party_asked`.
+2. Someone opens the party in Smartsheet and writes its name on the trail. Only then the engine reads the Party Name list fresh, finds the name in that mail's own text (not the quoted part), by rules or else by the LLM from a short list, and puts the row in line (`waiting`) with its Reference No. Log: `[mail 1123] party SUDHIR POWER PROJECTS LIMITED from the reply of … (mail 1150); entry form next`.
+3. Every mail of the trail is known by the question's Message-ID in its headers (In-Reply-To or References), however deep in the trail it is, and is noted `answer` (`answer_to` = the asked mail); none becomes an enquiry. Colleagues who are not in `senders` (the account holders) are read too, but only for such mails. A mail that names no party of the list is logged and the engine waits for the next one. There is no reminder.
+
+Only rows held after the lines are set are asked about; older HOLD rows stay as they were. The trail must keep the entry mailbox in To or Cc (reply all), and its mails must reach the folder the engine reads (for laserentry: Trash).
 
 ### Follow one mail in the log
 

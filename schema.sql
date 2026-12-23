@@ -35,7 +35,13 @@ ALTER TABLE emails
     ADD COLUMN IF NOT EXISTS write_state    TEXT,
     ADD COLUMN IF NOT EXISTS docket_no      TEXT,   -- the register's own number of the row, e.g. ENQ-22547-25-26
     ADD COLUMN IF NOT EXISTS sheet_row_id   BIGINT, -- Smartsheet's id of that register row
-    ADD COLUMN IF NOT EXISTS write_note     TEXT;   -- why it was refused, or which file could not be attached
+    ADD COLUMN IF NOT EXISTS write_note     TEXT,   -- why it was refused, or which file could not be attached
+    -- Also 'duplicate' (the same enquiry as mail `same_as`, never written), and for a party not in the list (src/gmail/party.rs):
+    -- 'ask_party' (the forwarder is to be asked) -> 'party_asked' (asked; waits for the reply) -> 'waiting' once the reply names it.
+    ADD COLUMN IF NOT EXISTS same_as        BIGINT, -- the earlier mail this one repeats ('duplicate') or corrects
+    ADD COLUMN IF NOT EXISTS party_asked_id TEXT,   -- Message-ID of the engine's question about the party, without < >
+    ADD COLUMN IF NOT EXISTS party_asked_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS answer_to      BIGINT; -- a reply to that question (status 'answer'): the mail it answers
 
 CREATE INDEX IF NOT EXISTS emails_thread ON emails (mailbox, thread_id);
 

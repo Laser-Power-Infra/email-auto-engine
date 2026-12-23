@@ -91,6 +91,13 @@ pub fn sender_allowed(from: &str, senders: &[String]) -> bool {
     })
 }
 
+/// A reply on one of the engine's questions about a party: its headers (In-Reply-To, References) name a Message-ID
+/// the engine made, "<party.N.T@...>". party.rs then checks it against the questions really asked.
+pub fn answers_a_question(raw: &[u8]) -> bool {
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").or_else(|| raw.windows(2).position(|w| w == b"\n\n")).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase().contains("<party.")
+}
+
 /// Gmail's thread number of each mail (by UID) from a raw FETCH answer, as hex: the same form the Gmail API calls `threadId`.
 pub fn gmail_thread_ids(answer: &str) -> HashMap<u32, String> {
     let number_after = |line: &str, key: &str| -> Option<u64> {
@@ -234,6 +241,12 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
     for sender in &mb.senders {
         uids.extend(after_mark(format!("UID {}:* FROM \"{}\"{since}", last + 1, sender.trim_start_matches('@')))?);
     }
+    // Replies on the engine's questions about a party (gmail/party.rs) can come from colleagues who are not on the list;
+    // of these mails only such replies are saved, below.
+    let domains: BTreeSet<&str> = mb.senders.iter().filter_map(|sender| sender.split('@').nth(1)).collect();
+    for domain in domains {
+        uids.extend(after_mark(format!("UID {}:* FROM \"@{domain}\"{since}", last + 1))?);
+    }
 
     let thread_ids = if gmail && !uids.is_empty() { fetch_gmail_thread_ids(mb, folder, &uids)? } else { HashMap::new() };
     let mut lines = Vec::new();
@@ -243,7 +256,7 @@ fn scan(session: &mut Session, mb: &Mailbox, folder: &str, db: &mut postgres::Cl
         let Some((raw, at)) = fetched.iter().find_map(|f| Some((f.body()?, arrival(f)))) else { continue };
         match parse(raw) {
             // The server search matches loosely, so check the real From address here.
-            Some(mut mail) if sender_allowed(&mail.sender, &mb.senders) => {
+            Some(mut mail) if sender_allowed(&mail.sender, &mb.senders) || answers_a_question(raw) => {
                 mail.thread_id = thread_ids.get(uid).cloned().or(mail.thread_id);
                 // Already in the database: nothing done, nothing logged.
                 if let Some(new) = db::save(db, &mb.address, folder, &mail, raw, None)? {

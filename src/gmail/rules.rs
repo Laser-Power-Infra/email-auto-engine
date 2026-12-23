@@ -360,6 +360,43 @@ pub fn shortlist(parties: &[String], hint: &str) -> Vec<String> {
     found.into_iter().take(20).map(|(_, party)| party.clone()).collect()
 }
 
+/// A colleague's own words asking for a register entry: "Pls. entry in smartsheet", "add the enquiry to the Smartsheet".
+pub fn asks_for_entry(text: &str) -> bool {
+    let text = text.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let sheet = text.contains("smartsheet") || text.contains("smart sheet") || text.contains("in the sheet") || text.contains("in sheet");
+    sheet && ["entry", "enter", "add", "register"].iter().any(|word| text.contains(word))
+}
+
+/// A colleague's own mail (no customer mail forwarded in it) that asks for an entry and carries the enquiry as a file,
+/// such as a portal tender's NIT PDF: the file is the enquiry. The party is picked by the LLM from the names of the list
+/// that the start of the file and the subject share words with; the colleague stands in as the enquiry's address, as
+/// for GeM dockets. `files` is the text of the mail's PDF and Excel files. None when the mail is not such a request.
+pub fn entry_request(mail: &Pending, files: &str, parties: &[String]) -> Option<(String, Value)> {
+    let body = mail.body_text.as_deref().unwrap_or("");
+    if !asks_for_entry(body) || files.trim().is_empty() {
+        return None;
+    }
+    let subject = bare(mail.subject.as_deref().unwrap_or(""));
+    let head: String = files.chars().take(3000).collect();
+    let candidates = shortlist(parties, &format!("{subject} {head}"));
+    let closest: Vec<&str> = candidates.iter().take(3).map(String::as_str).collect();
+    let answer = json!({
+        "entry": {
+            "party_name": null,
+            "party_as_written": format!("see the attached file{}", if closest.is_empty() { String::new() } else { format!("; closest: {}", closest.join(", ")) }),
+            "customer_email": mail.sender,
+            "original_subject": subject,
+            "enquiry_datetime": null,
+            "contact_person": null,
+            "contact_no": null,
+            "bid_number": null,
+        },
+        "party_candidates": candidates,
+        "items": [],
+    });
+    Some((kind(subject, &format!("{body}\n{head}")).to_string(), answer))
+}
+
 /// What the rules make of one mail.
 pub enum Found {
     /// Not an enquiry the rules can see: no register row.
@@ -563,6 +600,24 @@ mod tests {
         assert_eq!((unit_kind("R.Mtr."), unit_kind("K.M."), unit_kind("M.T"), unit_kind("Drums")), ("m", "km", "mt", "other"));
     }
 
+    #[test]
+    fn a_colleague_asks_for_an_entry_of_a_portal_tender() {
+        // Mail 1144 of 23 Dec 2026: no customer mail in it, only the railway portal's NIT PDF.
+        let asked = mail("amanna@us.com", "North Central Railway Tender No.12corecableRGC5026", "Pls. entry in smartsheet.\n-- Best Regards, Amarnath Manna");
+        let parties = ["NORTH CENTRAL RAILWAY", "EAST CENTRAL RAILWAY", "CENTRAL COALFIELDS LIMITED", "ABB"].map(String::from);
+        let nit = "NORTH CENTRAL RAILWAY - DIVISION Prayagraj\nTender Notice No: 12corecableRGC5026\nName of Work: Supply of 12 core cable";
+        let (kind, answer) = entry_request(&asked, nit, &parties).unwrap();
+        assert_eq!(kind, "Tender");
+        assert_eq!(answer["party_candidates"][0], "NORTH CENTRAL RAILWAY");
+        assert_eq!(answer["entry"]["customer_email"], "amanna@us.com");
+        assert_eq!(answer["entry"]["original_subject"], "North Central Railway Tender No.12corecableRGC5026");
+        // No file to read, or no request for an entry: not such a mail.
+        assert!(entry_request(&asked, " ", &parties).is_none());
+        assert!(entry_request(&mail("aniruddha@us.com", "Required approval for New Customer Entry", "kindly allow us to open a new customer in ERP"), nit, &parties).is_none());
+        assert!(asks_for_entry("Kindly add the enquiry to the Smartsheet for BENGAL POWER"));
+        assert!(!asks_for_entry("Please confirm drawing no. / revision"));
+    }
+
     fn mail(sender: &str, subject: &str, body: &str) -> Pending {
         Pending {
             id: 1, mailbox: "entry@gmail.com".into(), thread_id: None, sender: sender.into(), subject: Some(subject.into()),
@@ -580,6 +635,9 @@ mod tests {
             item_sheet: None,
             write: false,
             form: None,
+            ask_party_cc: None,
+            ask_new_party_to: None,
+            new_party_via: Vec::new(),
         };
         let register = Register {
             parties: vec!["CUSTOMER  INDIA LTD".into(), "GOVERNMENT-E-MARKETPLACE (GEM)".into()],

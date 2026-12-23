@@ -271,13 +271,15 @@ pub struct Pending {
 /// The waiting mails of `mailboxes` (the sales register step gives its own, so the mails of another flow are never taken).
 /// Oldest first, so the first mail of a chain gets its row before a reminder does.
 pub fn pending(db: &mut Client, limit: i64, mailboxes: &[String]) -> Result<Vec<Pending>> {
-    let rows = db.query(
+    // A reply to a question about the party is read by party.rs, never as an enquiry (as in party_answers).
+    let sql = format!(
         "SELECT id, mailbox, thread_id, sender, subject, body_text, body_html,
                 -- shortcut: the office is in India; make this a config value if a mailbox in another time zone is added
                 to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI')
-         FROM emails WHERE status = 'pending' AND mailbox = ANY($2) ORDER BY sent_at NULLS LAST, id LIMIT $1",
-        &[&limit, &mailboxes],
-    )?;
+         FROM emails a WHERE status = 'pending' AND mailbox = ANY($2) AND NOT EXISTS (SELECT 1 FROM emails q WHERE {ANSWERS})
+         ORDER BY sent_at NULLS LAST, id LIMIT $1"
+    );
+    let rows = db.query(sql.as_str(), &[&limit, &mailboxes])?;
     Ok(rows
         .iter()
         .map(|r| Pending { id: r.get(0), mailbox: r.get(1), thread_id: r.get(2), sender: r.get(3), subject: r.get(4), body_text: r.get(5), body_html: r.get(6), sent_local: r.get(7) })
@@ -388,6 +390,128 @@ pub fn to_backfill(db: &mut Client) -> Result<Vec<(i64, String, i64, String)>> {
         &[],
     )?;
     Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect())
+}
+
+/// The SQL test that mail `a` answers the question about the party asked on mail `q`: it replies to the question, or
+/// carries its Message-ID (a later mail of the same trail: References), or is a later mail of the asked mail's thread
+/// while the question is still open.
+// shortcut: the Message-ID is looked for in the whole saved mail, fine while few mails wait; keep References in a column if many do
+const ANSWERS: &str = "q.mailbox = a.mailbox AND q.party_asked_id IS NOT NULL
+     AND (a.in_reply_to = q.party_asked_id OR position(convert_to(q.party_asked_id, 'UTF8') IN a.raw) > 0
+          OR (q.write_state = 'party_asked' AND a.thread_id IS NOT NULL AND a.thread_id = q.thread_id AND a.sent_at > q.party_asked_at))";
+
+/// The enquiries of this customer address from the 3 days before mail `id`, newest first; repeats left out
+/// (they point to their first mail, which is in the list itself).
+pub fn earlier_enquiries(db: &mut Client, id: i64, email: &str) -> Result<Vec<crate::gmail::repeat::Earlier>> {
+    let rows = db.query(
+        "SELECT e.id, coalesce(e.entry_proposed->'enquiry'->>'subject', e.subject, ''),
+                coalesce(e.analysis->'entry'->>'enquiry_datetime', to_char(e.sent_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI'), ''),
+                e.docket_no, e.entry_proposed->'enquiry'->>'reference_no', coalesce(e.entry_proposed->'items', '[]')::text, left(coalesce(e.body_text, ''), 3000)
+         FROM emails e, emails m
+         WHERE m.id = $1 AND e.id <> m.id AND e.mailbox = m.mailbox AND e.entry_proposed IS NOT NULL
+           AND lower(e.entry_proposed->'enquiry'->>'email') = lower($2) AND coalesce(e.write_state, '') <> 'duplicate'
+           AND e.sent_at <= m.sent_at AND e.sent_at > m.sent_at - interval '3 days'
+         ORDER BY e.sent_at DESC, e.id DESC LIMIT 5",
+        &[&id, &email],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| crate::gmail::repeat::Earlier { id: r.get(0), subject: r.get(1), when: r.get(2), docket: r.get(3), reference: r.get(4), items: r.get(5), body: r.get(6) })
+        .collect())
+}
+
+/// Notes the earlier mail this one repeats or corrects. A repeat is never written: 'duplicate', with the reason.
+pub fn mark_repeat(db: &mut Client, id: i64, same_as: i64, duplicate: bool, note: &str) -> Result<()> {
+    db.execute(
+        "UPDATE emails SET same_as = $2, write_state = CASE WHEN $3 THEN 'duplicate' ELSE write_state END,
+                write_note = CASE WHEN $3 THEN $4 ELSE write_note END WHERE id = $1",
+        &[&id, &same_as, &duplicate, &note],
+    )?;
+    Ok(())
+}
+
+/// A row held because its party is not in the list: its forwarder is to be asked (party.rs).
+pub fn ask_party(db: &mut Client, id: i64) -> Result<()> {
+    db.execute("UPDATE emails SET write_state = 'ask_party' WHERE id = $1 AND write_state IS NULL", &[&id])?;
+    Ok(())
+}
+
+/// A mail whose forwarder is to be asked for the party.
+pub struct ToAsk {
+    pub id: i64,
+    pub mailbox: String,
+    pub sender: String,
+    pub subject: Option<String>,
+    pub message_id: Option<String>,
+    /// `entry_proposed`, as text.
+    pub row: String,
+    /// For the trailing mail under the question: its text, and when it was sent ("DD Mon YYYY, HH:MM", office clock).
+    pub body_text: Option<String>,
+    pub date: Option<String>,
+}
+
+pub fn to_ask(db: &mut Client) -> Result<Vec<ToAsk>> {
+    let rows = db.query(
+        "SELECT id, mailbox, sender, subject, message_id, entry_proposed::text, body_text, to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY, HH24:MI')
+         FROM emails WHERE write_state = 'ask_party' AND entry_proposed IS NOT NULL ORDER BY sent_at NULLS LAST, id LIMIT 20",
+        &[],
+    )?;
+    Ok(rows
+        .iter()
+        .map(|r| ToAsk { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), row: r.get(5), body_text: r.get(6), date: r.get(7) })
+        .collect())
+}
+
+/// The question went out: the mail waits for the reply on its thread.
+pub fn asked(db: &mut Client, id: i64, message_id: &str) -> Result<()> {
+    db.execute("UPDATE emails SET write_state = 'party_asked', party_asked_id = $2, party_asked_at = now() WHERE id = $1", &[&id, &message_id])?;
+    Ok(())
+}
+
+/// A saved mail that answers a question about the party, with the mail it answers.
+pub struct Answer {
+    pub id: i64,
+    pub sender: String,
+    pub body_text: Option<String>,
+    pub asked: i64,
+    /// `entry_proposed` of the asked mail, as text.
+    pub row: String,
+    /// The customer's send time of the asked mail, "YYYY-MM-DD HH:MM", for its Reference No.
+    pub when: Option<String>,
+    /// Still waiting for the party; false once an earlier answer gave it (later mails of the trail are only noted).
+    pub open: bool,
+}
+
+/// Waiting mails that answer a question about the party (`ANSWERS`), each with the one question it answers.
+pub fn party_answers(db: &mut Client) -> Result<Vec<Answer>> {
+    let sql = format!(
+        "SELECT * FROM (
+             SELECT DISTINCT ON (a.id) a.id, a.sender, a.body_text, q.id AS asked, q.entry_proposed::text,
+                    coalesce(q.analysis->'entry'->>'enquiry_datetime', to_char(q.sent_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI')),
+                    q.write_state = 'party_asked', a.sent_at
+             FROM emails a JOIN emails q ON {ANSWERS}
+             WHERE a.status = 'pending' ORDER BY a.id, q.party_asked_at DESC
+         ) found ORDER BY sent_at NULLS LAST, id"
+    );
+    let rows = db.query(sql.as_str(), &[])?;
+    Ok(rows.iter().map(|r| Answer { id: r.get(0), sender: r.get(1), body_text: r.get(2), asked: r.get(3), row: r.get(4), when: r.get(5), open: r.get(6) }).collect())
+}
+
+/// The reply is read: it is no enquiry of its own, so the analysis step leaves it.
+/// `usage` and `model`: the LLM call that read it, if one did, counted for the money limit like any other.
+pub fn answered(db: &mut Client, id: i64, asked: i64, usage: Option<&str>, model: Option<&str>) -> Result<()> {
+    db.execute(
+        "UPDATE emails SET status = 'answer', answer_to = $2, analysed_at = now(), usage = ($3::text)::jsonb, model = CASE WHEN $3::text IS NULL THEN NULL ELSE $4 END
+         WHERE id = $1",
+        &[&id, &asked, &usage, &model],
+    )?;
+    Ok(())
+}
+
+/// The party is known now: the row with it goes in line for the write step.
+pub fn party_found(db: &mut Client, id: i64, row: &str) -> Result<()> {
+    db.execute("UPDATE emails SET entry_proposed = ($2::text)::jsonb, write_state = 'waiting' WHERE id = $1 AND write_state = 'party_asked'", &[&id, &row])?;
+    Ok(())
 }
 
 /// The `usage` numbers of every LLM call of the last 24 hours, for the money limit.

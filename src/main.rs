@@ -164,6 +164,14 @@ fn cycle(cfg: &config::Config) -> bool {
             ok = false;
         }
     }
+    // Before the analysis, so a reply about a party is never taken for a new enquiry.
+    match gmail::party::run(cfg, &mut db) {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("party questions: {}", full(e.as_ref()));
+            ok = false;
+        }
+    }
     if let Some(sheet) = &cfg.smartsheet {
         match analyse::run(cfg.analysis.as_ref(), sheet, &config::own_domains(cfg), &config::gmail_mailboxes(cfg), &mut db) {
             // Nothing waiting is not news: the mail lines above already say why.

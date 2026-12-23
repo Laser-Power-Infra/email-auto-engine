@@ -81,6 +81,14 @@ types = { purchase_enquiry = "Purchase", tender_enquiry = "Tender", laser_tender
 # and its files go in through the entry form instead, by the form filler (form/, docker-compose.yml), logged in with
 # ACCOUNT_EMAIL / ACCOUNT_PASSWORD from .env. Only the item rows then use the API. README "Write through the form".
 # form = { url = "https://app.smartsheet.com/b/form/...", filler = "http://email-form-filler:3000" }
+# A row held because its party is not in the Party Name list: the forwarder is asked by a reply on the mail (from the
+# mailbox, by Gmail SMTP with its app password), with this address in Cc; once someone replies with the party, the row
+# goes in. README "Party not in the list: ask on the mail".
+# ask_party_cc = "enquiry@yourcompany.com"
+# A new party through a shared inbox (the forwarded chain holds a mail from one of new_party_via): asked only to
+# this person, who gives the enquiry to an account holder.
+# ask_new_party_to = "salesmanager@yourcompany.com"
+# new_party_via    = ["sales@yourcompany.com", "info@yourcompany.com"]
 
 # Optional: every file of a new mail goes to a Google Drive folder and the database keeps only its link.
 # Make the folder once with `--drive-setup` (it prints the id). Login: GOOGLE_* in .env. README "Files on Google Drive".
