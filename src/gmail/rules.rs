@@ -17,6 +17,8 @@ pub struct Forward {
     /// "YYYY-MM-DD HH:MM", the clock time as printed.
     pub when: Option<String>,
     pub subject: Option<String>,
+    /// Who it went to: its To and Cc lines, lower case.
+    pub to: String,
     /// Where the forwarded text starts in the unquoted body.
     pub text_at: usize,
 }
@@ -73,6 +75,7 @@ fn forward(fields: &[(String, String)], text_at: usize) -> Option<Forward> {
         email,
         when: get("date").or(get("sent")).and_then(when),
         subject: get("subject").filter(|s| !s.is_empty()).map(String::from),
+        to: format!("{} {}", get("to").unwrap_or(""), get("cc").unwrap_or("")).to_ascii_lowercase(),
         text_at,
     })
 }

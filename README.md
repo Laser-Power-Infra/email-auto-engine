@@ -230,7 +230,7 @@ new_party_via    = ["sales@laserpowerinfra.com", "info@laserpowerinfra.com"]
 
 1. The engine answers on the mail's own thread, once ("Re: <subject>"), from the entry mailbox, in one of two ways:
    - **Flow 1**, to the person who forwarded it, with `ask_party_cc` in Cc: "Dear Sir/Madam, Please arrange to open a party code for this trailing mail enquiry, as the party is not available in our system." Then the party as written, the email, the subject and the closest names of the list.
-   - **Flow 2**, when the forwarded chain holds a mail from one of `new_party_via` (a new party through a shared inbox): only to `ask_new_party_to`, no Cc: "Dear Sir, With reference to the trailing email enquiry, the party is currently not available in our system. However, as this is a new party, kindly allocate the enquiry to one of our account holders for further processing." He gives it to an account holder on that trail.
+   - **Flow 2**, when the forwarded chain holds a mail from or to one of `new_party_via` (a new party that came in through a shared inbox): only to `ask_new_party_to`, no Cc: "Dear Sir, With reference to the trailing email enquiry, the party is currently not available in our system. However, as this is a new party, kindly allocate the enquiry to one of our account holders for further processing." He gives it to an account holder on that trail.
 
    Under the text the trailing mail is quoted (its From, Date, Subject and text). The wordings are `ASK_FORWARDER` and `ASK_NEW_PARTY` at the top of `party.rs`. It is sent through Gmail's SMTP with the mailbox's app password (`password_env`), so nothing new goes in `.env`. Log: `[mail 1123] asked puja.agarwal@laserpowerinfra.com (Cc enquiry@laserpowerinfra.com) to open the party, by a reply on the mail`. The mail is `party_asked`.
 2. Someone opens the party in Smartsheet and writes its name on the trail. Only then the engine reads the Party Name list fresh, finds the name in that mail's own text (not the quoted part), by rules or else by the LLM from a short list, and puts the row in line (`waiting`) with its Reference No. Log: `[mail 1123] party SUDHIR POWER PROJECTS LIMITED from the reply of … (mail 1150); entry form next`.
@@ -436,48 +436,82 @@ SELECT a.id, a.kind, a.filename, a.drive_link FROM attachments a WHERE a.email_i
 
 ## Architecture
 
-What talks to what. The engine is one small program in one container. It changes nothing in a mailbox and writes nothing to Smartsheet. The only thing it sends out is the Laser Power mails to their POST API (section 9).
+What talks to what. Two containers on the server: the engine (one Rust program) and the form filler (a browser). The engine only reads the mailboxes. It writes to Postgres, Smartsheet (through the form and the API), Google Drive, the POST API and the WhatsApp queue, and it sends mail only to ask staff about a missing party.
 
 ```mermaid
 flowchart LR
-    subgraph Outside["Outside services"]
-        G["Gmail mailbox<br/>IMAP, read-only"]
-        S["Smartsheet<br/>read-only: party names and past rows"]
-        C["Claude API<br/>optional"]
+    subgraph Mail["Mailboxes: Gmail, IMAP, read-only"]
+        M1["laserentry.one@gmail.com<br/>Trash: sales enquiries<br/>flow gmail"]
+        M2["puja.agarwal@<br/>Inbox: reverse_auction<br/>Sent: to laserentry / enquiry@<br/>flow laserpower"]
+        M3["sales@<br/>Inbox: tender_clarification<br/>flow laserpower"]
     end
-    subgraph Server["Server: Docker, network infra"]
-        E["email-auto-engine<br/>one Rust program"]
-        P[("PostgreSQL<br/>database email_engine")]
+    subgraph Engine["Container email-auto-engine: one Rust program"]
+        F["fetch.rs<br/>read folders, save new mails"]
+        LP["laserpower/<br/>categories, Sent relay, WhatsApp"]
+        PA["gmail/party.rs<br/>ask about a missing party,<br/>read the replies"]
+        AN["gmail/analyse.rs<br/>rules.rs + LLM + repeat.rs"]
+        WR["gmail/write.rs<br/>register row, item rows,<br/>Utility backfill"]
+        UI["ui.rs + gmail/feed.rs<br/>tables page and GTP feed, port 8080"]
     end
-    G -->|"new mails"| E
-    G2["Laser Power mailbox<br/>Inbox and Sent folder, read-only"] -->|"category mails, sent mails"| E
-    E -->|"POST, with the key"| X["POST API<br/>(section 9)"]
-    S -->|"sales register"| E
-    E <-->|"mails, attachments, rows"| P
-    E -.->|"only the fields the rules left empty"| C
-    E -->|"dry run"| L["Console log"]
-    P --> K["compare.ps1"]
-    S --> K
-    K --> V["compare.csv"]
-    A["AUTO GTP"] -->|"docket number, with the key"| E
+    FF["Container email-form-filler<br/>form/fill.js: Chromium on Xvfb, port 3000"]
+    DB[("PostgreSQL email_engine<br/>emails, attachments,<br/>folder_state, relayed")]
+    CL["Claude API<br/>claude-haiku-5-5"]
+    SS["Smartsheet<br/>Sales Enquiry 3 register,<br/>item list, entry form"]
+    GD["Google Drive<br/>Email engine folder"]
+    SM["Gmail SMTP<br/>smtp.gmail.com:465"]
+    ST["Staff: forwarders,<br/>Touhid, Aniruddha, account holders"]
+    API["POST API<br/>send_armouring"]
+    Q["WhatsApp queue<br/>RabbitMQ, amqps"]
+    GTP["AUTO GTP"]
+    BR["Browser"]
+
+    M1 --> F
+    M2 --> LP
+    M3 --> LP
+    F -->|"mails"| DB
+    F -->|"files and the mail's print"| GD
+    LP -->|"mails"| DB
+    LP -->|"files"| GD
+    LP -->|"sent mails, once"| API
+    LP -->|"one message per new mail"| Q
+    AN <-->|"pending mails, proposed rows"| DB
+    AN -.->|"only what the rules left empty"| CL
+    AN -->|"party list, past rows"| SS
+    PA <--> DB
+    PA -->|"party list, read fresh"| SS
+    PA --> SM
+    SM -->|"question on the mail's thread"| ST
+    ST -->|"reply all"| M1
+    WR <--> DB
+    WR -->|"7 fields, print, files"| FF
+    FF -->|"Submit"| SS
+    WR -->|"item rows, Utility, STATE, Country"| SS
+    UI -->|"read only"| DB
+    GTP -->|"docket number, with the key"| UI
+    BR --> UI
 ```
 
 | Part | What it does |
 |---|---|
 | **Shared by every mailbox** | |
-| `src/main.rs` | The loop: one cycle every `poll_seconds`. |
-| `src/config.rs` | Reads `config.toml`: mailboxes with their `flow`, senders, sheet ids, LLM settings. |
-| `src/fetch.rs` | Opens each folder read-only, finds the mails that arrived since the last check, saves the ones from listed senders. |
-| `src/db.rs`, `schema.sql` | The tables: `emails` (one row per saved mail, with its proposed register row), `attachments`, `folder_state` (how far each folder was read), `relayed` (one note per Laser Power mail given to the POST API). |
+| `src/main.rs` | Start-up and the loop: one cycle every `poll_seconds`, the steps in the order shown below. |
+| `src/config.rs` | Reads `config.toml`: mailboxes with their `flow`, senders, categories, sheet ids, LLM settings, the party questions. |
+| `src/fetch.rs` | Opens each folder read-only and finds the mails that arrived since the last check. Saves the ones from listed senders, and colleagues' replies to a party question. |
+| `src/db.rs`, `schema.sql` | The tables: `emails` (one row per saved mail, with its proposed row and `write_state`), `attachments`, `folder_state` (how far each folder was read), `relayed` (one note per Laser Power mail given to the POST API). |
+| `src/drive.rs` | Puts each file, and a sales mail's PDF print, on Google Drive. The database keeps the link. |
 | `src/text.rs` | Takes the text out of PDF and Excel attachments and cuts it into parts. |
 | **`src/gmail/`: sales enquiries** | The work on the mails of the `flow = "gmail"` mailboxes. |
-| `src/gmail/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table. |
-| `src/gmail/analyse.rs` | Runs the rules for every waiting mail and asks the LLM only for what is still missing. |
-| `src/gmail/sheet.rs` | Reads the register from Smartsheet, builds the row as the entry form would send it, prints it. |
+| `src/gmail/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table, and a colleague's "entry in smartsheet" request. |
+| `src/gmail/analyse.rs` | Runs the rules for every waiting mail, asks the LLM only for what is still missing, and decides WRITE or HOLD. |
+| `src/gmail/repeat.rs` | The same enquiry again (another forward, sent twice) or a correction: by rule, else by the LLM. |
+| `src/gmail/party.rs` | A missing party: the question by SMTP on the mail's thread, and reading the replies on that trail. |
+| `src/gmail/sheet.rs` | Reads the register from Smartsheet and builds the row as the entry form would send it. |
+| `src/gmail/write.rs` | Puts WRITE rows in: the register row through the form filler, the item rows by the API, then the Utility backfill. |
+| `src/gmail/print.rs` | The mail as a PDF in Gmail's print layout, sent with the form. |
 | `src/gmail/feed.rs` | The GTP feed: a small read-only web API, behind a key. It also serves the tables page, on the same port. |
 | `src/ui.rs`, `src/ui.html` | The tables page (section 5): read-only, no login. |
 | `form/` | The form filler: enters register rows through the Sales Enquiry 3 form with a browser ("Write through the form"). |
-| **`src/laserpower/`: the Laser Power mailbox** | The work on the `flow = "laserpower"` mailboxes: saves the Inbox mails whose subject fits a category, and saves the mails in Sent that went to the `sent_to` addresses and gives each to the POST API (section 9). |
+| **`src/laserpower/`: the Laser Power mailboxes** | The work on the `flow = "laserpower"` mailboxes. Inbox mails whose subject fits a category are saved, and told on WhatsApp when the category says so. Mails in Sent that went to the `sent_to` addresses are saved and each is given to the POST API (section 9). |
 | `compare.ps1` | Run by hand: matches the proposed rows with the rows people made. |
 
 ### Two mailboxes, two folders
@@ -503,35 +537,98 @@ If the tests or the build fail, the server keeps the version it has.
 
 ## Process flow
 
-What happens to one mail, from the mailbox to the console. The cycle repeats every `poll_seconds`.
+### From start to the end of one cycle
 
 ```mermaid
 flowchart TD
-    A["Every poll_seconds:<br/>open each folder read-only"] --> B{"First check of this folder<br/>and no since date?"}
-    B -->|"yes"| B1["Note where the folder ends.<br/>Read nothing: only later mails count"]
-    B -->|"no"| C["Find the mails that arrived<br/>since the last check"]
-    C --> D{"Sender on the<br/>senders list?"}
-    D -->|"no"| D1["Log: not saved,<br/>sender is not on the list"]
-    D -->|"yes"| E["Save the mail and its attachments<br/>status: pending"]
-    E --> F["Rules read the mail"]
-    F --> G{"What is it?"}
-    G -->|"not an enquiry"| G1["Category other.<br/>Log: no register row"]
-    G -->|"GeM docket mail"| G2["Tender docket row,<br/>no item list"]
-    G -->|"enquiry"| H{"Is a field<br/>still missing?"}
-    H -->|"no"| M["Build the register row,<br/>the item rows and the file names"]
-    H -->|"yes, LLM off"| M
-    H -->|"yes, LLM on"| I["LLM step 1: the mail body only,<br/>for the missing fields"]
-    I --> J{"Item list<br/>still missing?"}
-    J -->|"no"| M
-    J -->|"yes"| K["LLM step 2: attachment text in parts.<br/>Stop when the list is complete,<br/>or at the size or money limit"]
-    K --> M
-    G2 --> N
-    M --> N{"Any problem<br/>on the row?"}
-    N -->|"none"| W["WRITE"]
-    N -->|"some"| X["HOLD with the reason"]
-    W --> Z["Save the row in emails.entry_proposed,<br/>status: analysed.<br/>Print it to the console"]
-    X --> Z
+    S["Start: read config.toml and .env,<br/>connect to Postgres and add any new columns (schema.sql),<br/>check Drive, open the tables page and GTP feed on port 8080"] --> L["Every poll_seconds, 120 s: one cycle"]
+    L --> MB["1. Each mailbox in turn.<br/>A failure in one does not stop the others"]
+    MB --> FL{"flow?"}
+    FL -->|"gmail: laserentry"| G1["fetch.rs: new mails since the last UID in Trash.<br/>Save the ones from senders, and replies to a party question.<br/>Files and the mail's print go to Drive.<br/>status: pending"]
+    FL -->|"laserpower: puja, sales@"| P1["Inbox: save mails whose subject fits a category"]
+    P1 --> P2["WhatsApp: one message on the queue per new mail<br/>of a category with a whatsapp part"]
+    P2 --> P3["Sent: mails to the sent_to addresses saved as send_armouring<br/>and POSTed to the API once, send and forget"]
+    G1 --> PQ
+    P3 --> PQ
+    PQ["2. party.rs: read the replies on party questions,<br/>then send the questions still due"]
+    PQ --> AN["3. analyse.rs: every pending sales mail becomes a proposed row,<br/>WRITE or HOLD"]
+    AN --> WR["4. write.rs, when write = true: the waiting rows go into Smartsheet.<br/>Every 30 minutes: the Utility backfill"]
+    WR --> L
 ```
+
+### One sales enquiry, from the mailbox to the item list
+
+```mermaid
+flowchart TD
+    M["Mail in laserentry's Trash<br/>from a listed sender"] --> SV["Saved in emails, status pending.<br/>Attachments and the PDF print on Drive"]
+    SV --> R{"rules.rs reads it"}
+    R -->|"GeM 'Create the docket' mail"| GEM["Laser Tender row, no item list"]
+    R -->|"a forwarded customer mail,<br/>or the customer wrote directly"| EN["Enquiry: customer email, subject, time,<br/>contact, party by its address or a short list,<br/>item table from Excel or the body"]
+    R -->|"a colleague's own mail:<br/>'entry in smartsheet' with a PDF"| ER["Entry request: the file is the enquiry,<br/>the colleague is the address"]
+    R -->|"anything else"| OT{"LLM finds a customer<br/>email in it?"}
+    OT -->|"no"| OTH["category other: no row"]
+    OT -->|"yes"| LLM
+    EN --> LLM["LLM only for the fields still empty:<br/>1. the body; 2. attachment text in parts until the items are found.<br/>Stops at the daily money limit"]
+    ER --> LLM
+    LLM --> ROW["Proposed row: register fields, item rows, file names.<br/>Reference No = 3 letters of the party + the customer's time"]
+    ROW --> RP{"repeat.rs: an enquiry of the same<br/>customer email in the 3 days before?"}
+    RP -->|"same subject and the same moment,<br/>or exactly 5 h 30 m apart"| DUP["duplicate: never written"]
+    RP -->|"LLM: same"| DUP
+    RP -->|"LLM: correction"| COR["Subject starts with 'Correction of ENQ-…'"]
+    RP -->|"LLM: new, or none before"| PR
+    COR --> PR{"What keeps the row out?"}
+    GEM --> PR
+    PR -->|"nothing"| WAIT["waiting"]
+    PR -->|"only the party: not in the list"| ASK{"Forwarded chain holds a mail<br/>from or to sales@ or info@?"}
+    PR -->|"a later mail of a thread that has a row,<br/>or no reference number"| HOLD["HOLD: left for a person"]
+    ASK -->|"no: flow 1"| Q1["Reply on the thread to the forwarder, Cc Touhid:<br/>please open a party code for this trailing mail"]
+    ASK -->|"yes: flow 2"| Q2["Reply to Aniruddha only:<br/>new party, allocate it to an account holder"]
+    Q1 --> PA["party_asked"]
+    Q2 --> PA
+    PA --> REP["A mail on that trail comes back: our Message-ID in its headers.<br/>Saved as answer, never as an enquiry"]
+    REP --> FIND{"Party list read fresh:<br/>is a party of the list named in it?"}
+    FIND -->|"no"| PA
+    FIND -->|"yes: party set, Reference No made"| WAIT
+    WAIT --> RF{"Reference No already<br/>in the register?"}
+    RF -->|"yes"| REF["refused: left for a person"]
+    RF -->|"no"| FORM["Form filler: the 7 fields, the PDF print and the files.<br/>Submit, noted submitted"]
+    FORM --> FOUND{"Row found at the end of the register<br/>by its Reference No within a minute?"}
+    FOUND -->|"no, or the form refused it"| REF
+    FOUND -->|"yes: Smartsheet gave the Docket No"| ITEMS["Item rows by the API under the Docket No:<br/>PARTY ITEM NAME, QTY, Unit. Noted written"]
+    ITEMS --> BF["Every 30 minutes: once marketing fills the register's Utility,<br/>the Utility and the usual STATE and Country go into the empty item cells. done"]
+```
+
+### The Laser Power mailboxes
+
+```mermaid
+flowchart LR
+    PI["puja.agarwal@ Inbox"] -->|"subject has RA, Reverse Auction or Auction,<br/>not from superprocure"| RA["saved: reverse_auction<br/>(WhatsApp paused)"]
+    SI["sales@ Inbox"] -->|"subject has Clarification or Required document"| TC["saved: tender_clarification"]
+    TC --> WA["WhatsApp group,<br/>through the queue"]
+    PS["puja.agarwal@ Sent"] -->|"sent to laserentry or enquiry@"| SA["saved: send_armouring"]
+    SA --> POST["POST API, once,<br/>with its files; a note in relayed"]
+```
+
+### The states of a sales mail (`emails.write_state`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> waiting: WRITE row
+    [*] --> ask_party: held only for the party
+    [*] --> duplicate: the same enquiry again
+    ask_party --> party_asked: question sent
+    party_asked --> waiting: a reply names the party
+    waiting --> submitted: entry form submitted
+    submitted --> row: row found in the register
+    waiting --> row: through the API, without the form
+    row --> items: item rows added
+    items --> written: files on the row, or they came with the form
+    written --> done: Utility copied to the item rows
+    waiting --> refused: Reference No already there
+    submitted --> refused: row not found, or the form refused it
+```
+
+A mail with no `write_state` was never in line: category other, a HOLD row, or analysed before writing was on.
 
 The log holds only what was done: a saved mail, a mail sent to the API, a WhatsApp message, a register row, and errors. A check that saves nothing prints nothing; mails from senders off the list, or already saved, are not logged.
 

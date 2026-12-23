@@ -85,7 +85,7 @@ types = { purchase_enquiry = "Purchase", tender_enquiry = "Tender", laser_tender
 # mailbox, by Gmail SMTP with its app password), with this address in Cc; once someone replies with the party, the row
 # goes in. README "Party not in the list: ask on the mail".
 # ask_party_cc = "enquiry@yourcompany.com"
-# A new party through a shared inbox (the forwarded chain holds a mail from one of new_party_via): asked only to
+# A new party through a shared inbox (the forwarded chain holds a mail from or to one of new_party_via): asked only to
 # this person, who gives the enquiry to an account holder.
 # ask_new_party_to = "salesmanager@yourcompany.com"
 # new_party_via    = ["sales@yourcompany.com", "info@yourcompany.com"]

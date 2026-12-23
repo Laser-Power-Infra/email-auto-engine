@@ -59,9 +59,13 @@ fn trail(mail: &db::ToAsk) -> String {
     text
 }
 
-/// Flow 2: the forwarded chain holds a mail from one of the shared inboxes, so the party is new to everyone.
+/// Flow 2: the enquiry came in through one of the shared inboxes, so the party is new to everyone: a mail of the
+/// forwarded chain is from one of them, or was sent to one of them (To or Cc).
 fn via_shared_inbox(body: &str, via: &[String]) -> bool {
-    crate::gmail::rules::forwards(&crate::gmail::rules::unquote(body)).iter().any(|forward| via.iter().any(|inbox| inbox.eq_ignore_ascii_case(&forward.email)))
+    let chain = crate::gmail::rules::forwards(&crate::gmail::rules::unquote(body));
+    chain.iter().any(|forward| {
+        via.iter().any(|inbox| inbox.eq_ignore_ascii_case(&forward.email) || forward.to.contains(&inbox.to_ascii_lowercase()))
+    })
 }
 
 /// "=?UTF-8?B?...?=" for a header that may hold any character.
@@ -304,6 +308,12 @@ mod tests {
         let deeper = format!("fyi\n\n---------- Forwarded message ---------\nFrom: Puja <puja@laserpowerinfra.com>\nDate: Mon, Dec 21, 2026 at 6:00 PM\nSubject: Fwd: Enquiry\nTo: <enquiry@laserpowerinfra.com>\n\n\n{}", forward("info@laserpowerinfra.com"));
         assert!(via_shared_inbox(&deeper, &via));
         assert!(!via_shared_inbox(&forward("buyer@customer.in"), &via));
+        // Mail 1161 of 23 Dec 2026: the customer wrote to info@, and a colleague forwarded it from there.
+        let to_info = "Dear Entry Team,\nPlease find below mail for necessary action.\n------------------------------\n---------- Forwarded message ----------\n\
+            From: \"TRANSGLOBAL POWER LIMITED\" <transglobalpower@gmail.com>\nDate: 23 Dec 2026, 14:30\nSubject: Re: Tender Enquiry for the supply of 33KV AL59 ACS Covered\n\
+            Conductor A/c. KSEBL\nTo: info@laserpowerinfra.com\nCc: \"srini.dasappa\" <srini.dasappa@gmail.com>\n\nDear Sir\nPlease find the technical specifications attached herewith";
+        assert!(via_shared_inbox(to_info, &via));
+        assert!(!via_shared_inbox(&to_info.replace("info@", "puja@"), &via));
 
         // The entry mailbox saves a colleague's mail only when it answers one of the engine's questions.
         let reply = b"From: holder@laserpowerinfra.com\r\nSubject: Re: Enquiry\r\nReferences: <orig@mail.gmail.com> <party.1123.1798007153681@gmail.com> <x@y>\r\n\r\nParty opened: SUDHIR POWER\r\n";

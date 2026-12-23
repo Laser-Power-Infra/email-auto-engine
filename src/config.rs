@@ -131,7 +131,7 @@ pub struct Smartsheet {
     /// A row held because its party is not in the list: the forwarder is asked by a reply on the mail, with this address
     /// in Cc, and the row is entered once someone answers on that thread with the party (src/gmail/party.rs).
     pub ask_party_cc: Option<String>,
-    /// A new party: an enquiry whose forwarded chain holds a mail from one of `new_party_via` (the shared inboxes) is
+    /// A new party: an enquiry whose forwarded chain holds a mail from or to one of `new_party_via` (the shared inboxes) is
     /// asked about only to this person, who gives it to an account holder.
     pub ask_new_party_to: Option<String>,
     #[serde(default)]
