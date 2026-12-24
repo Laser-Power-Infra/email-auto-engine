@@ -29,6 +29,8 @@ flow          = "laserpower"
 host          = "imap.gmail.com"
 password_env  = "MAILBOX_B_PASSWORD"
 sent_to       = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
+# Inbox mails from these that went to a `sent_to` address go to the API too (a colleague's forward). Default: the mailbox's own domain.
+# relay_inbox_from = ["@laserpowerinfra.com"]
 # since       = "2026-12-15"           # optional: also read the past, from this date on. Without it (real time) only
                                        # mails that arrive, or are sent, after the engine's first start are read.
 # Optional: INBOX mails whose subject holds one of the words (whole words, capitals do not matter) are saved under the

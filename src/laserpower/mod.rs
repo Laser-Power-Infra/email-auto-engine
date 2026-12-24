@@ -226,9 +226,10 @@ pub fn run(api: Option<&Laserpower>, queue: Option<&Whatsapp>, mb: &Mailbox, db:
     // After the Inbox step, so a mail saved in this cycle is told in this cycle. Not counted in the result.
     let told = queue.map_or(Ok(0), |queue| tell(queue, mb, db));
     let sent = api.map_or(Ok(0), |api| relay(api, &mut session, mb, db));
+    let forwarded = api.map_or(Ok(0), |api| relay_inbox(api, &mut session, mb, db));
     session.logout().ok();
     // A failure in one step does not stop the others; all are reported.
-    let steps = [saved, told.map(|_| 0), sent];
+    let steps = [saved, told.map(|_| 0), sent, forwarded];
     let errors: Vec<String> = steps.iter().filter_map(|step| step.as_ref().err().map(|e| e.to_string())).collect();
     if errors.is_empty() { Ok(steps.into_iter().flatten().sum()) } else { Err(errors.join("; ").into()) }
 }
@@ -269,18 +270,55 @@ fn http_agent() -> ureq::Agent {
 
 /// The Sent step: saves and sends the mails that are not sent yet, and returns how many went.
 fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
-    let key = std::env::var(&cfg.api_key_env).map_err(|_| format!("{} is not set (put it in .env)", cfg.api_key_env))?;
     let (folder, uidvalidity, newest) = sent_folder(session)?;
-    // Real time (no `since`): the newest Sent mail at the first look is the start mark; only later mails are sent.
-    let after = match db::last_uid(db, &mb.address, &folder, uidvalidity)? {
+    relay_folder(cfg, session, mb, db, &folder, &folder, uidvalidity, newest, None)
+}
+
+/// The key the Inbox forwards are kept under (start mark and notes), apart from the Inbox categories' own mark.
+const INBOX_RELAY: &str = "INBOX (forwards to the entry mailbox)";
+
+/// The Inbox step for forwards: an Inbox mail from one of `relay_inbox_from` that went to a `sent_to` address is sent
+/// to the API like a Sent one. Real time from its first look, or from `since`.
+fn relay_inbox(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client) -> Result<usize> {
+    let from = inbox_senders(mb);
+    let info = session.examine("INBOX")?;
+    let validity = info.uid_validity.ok_or("mail server did not report UIDVALIDITY")?;
+    let newest = info.uid_next.ok_or("mail server did not report UIDNEXT")?.saturating_sub(1);
+    // The first look starts at the mails of the last days (the search's real-time window), not at the newest: a forward
+    // that came just before this step was switched on still goes.
+    if db::last_uid(db, &mb.address, INBOX_RELAY, validity)?.is_none() {
+        let recent = session.uid_search(fetch::search_since(mb, fetch::unix_now()).trim())?;
+        let start = recent.iter().min().map_or(newest, |first| first.saturating_sub(1));
+        db::set_last_uid(db, &mb.address, INBOX_RELAY, validity, start)?;
+    }
+    relay_folder(cfg, session, mb, db, "INBOX", INBOX_RELAY, validity, newest, Some(&from))
+}
+
+/// Whose Inbox mails to the entry mailbox are sent: `relay_inbox_from`, or else the mailbox's own domain (our own people).
+fn inbox_senders(mb: &Mailbox) -> Vec<String> {
+    if !mb.relay_inbox_from.is_empty() {
+        return mb.relay_inbox_from.clone();
+    }
+    mb.address.rsplit_once('@').map(|(_, domain)| vec![format!("@{}", domain.to_ascii_lowercase())]).unwrap_or_default()
+}
+
+/// Sends the mails of the open folder that went to a `sent_to` address (and, with `from`, came from one of those)
+/// and are not sent yet. `mark` keys the start mark and the notes. Returns how many went.
+#[allow(clippy::too_many_arguments)]
+fn relay_folder(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut postgres::Client, folder: &str, mark: &str,
+    uidvalidity: u32, newest: u32, from: Option<&[String]>) -> Result<usize> {
+    let key = std::env::var(&cfg.api_key_env).map_err(|_| format!("{} is not set (put it in .env)", cfg.api_key_env))?;
+    let folder = folder.to_string();
+    // Real time (no `since`): the newest mail at the first look is the start mark; only later mails are sent.
+    let after = match db::last_uid(db, &mb.address, mark, uidvalidity)? {
         Some(mark) => mark,
         None => {
-            db::set_last_uid(db, &mb.address, &folder, uidvalidity, newest)?;
+            db::set_last_uid(db, &mb.address, mark, uidvalidity, newest)?;
             newest
         }
     };
     let matching = matching(session, mb, after)?;
-    let at = SentFolder { mailbox: &mb.address, folder: &folder, uidvalidity };
+    let at = SentFolder { mailbox: &mb.address, folder: mark, uidvalidity };
     // A mail that already killed the engine three times is set aside, so the others are sent.
     for uid in db::relay_give_up(db, &at)? {
         println!("    mail number {uid} of {folder}: not sent to the API, the engine failed on it 3 times, it needs a person");
@@ -319,6 +357,13 @@ fn relay(cfg: &Laserpower, session: &mut fetch::Session, mb: &Mailbox, db: &mut 
         if !mail.to.iter().chain(&mail.cc).chain(&mail.bcc).any(|address| fetch::sender_allowed(address, &mb.sent_to)) {
             db::relay_note(db, &at, uid, raw.len(), Some("not sent: it did not go to a `sent_to` address"), mail.message_id.as_deref(), mail.subject.as_deref())?;
             continue;
+        }
+        // An Inbox mail goes only when one of our own people sent it (a forward to the entry mailbox), not the customer's own.
+        if let Some(from) = from {
+            if !fetch::sender_allowed(&mail.sender, from) {
+                db::relay_note(db, &at, uid, raw.len(), Some("not sent: not from a `relay_inbox_from` sender"), mail.message_id.as_deref(), mail.subject.as_deref())?;
+                continue;
+            }
         }
         // Gmail's own thread id when the server gives it, in the database and for the API.
         mail.thread_id = threads.get(&uid).cloned().or(mail.thread_id);
@@ -411,6 +456,21 @@ mod tests {
         assert_eq!(todo[..3], [39, 37, 36]);
         assert!(!todo.contains(&5));
         assert!(pick(&matching, &matching).is_empty());
+    }
+
+    #[test]
+    fn inbox_forwards_from_our_own_domain_by_default() {
+        let toml = r#"address = "Puja.Agarwal@LaserPowerInfra.com"
+host = "imap.gmail.com"
+password_env = "P"
+flow = "laserpower"
+sent_to = ["laserentry.one@gmail.com"]"#;
+        let mb: Mailbox = toml::from_str(toml).unwrap();
+        assert_eq!(inbox_senders(&mb), vec!["@laserpowerinfra.com".to_string()]);
+        assert!(fetch::sender_allowed("delhi.marketing2@laserpowerinfra.com", &inbox_senders(&mb)));
+        assert!(!fetch::sender_allowed("kirti.ramchandani@siemens-energy-india.com", &inbox_senders(&mb)));
+        let mb: Mailbox = toml::from_str(&format!("{toml}\nrelay_inbox_from = [\"boss@us.com\"]")).unwrap();
+        assert_eq!(inbox_senders(&mb), vec!["boss@us.com".to_string()]);
     }
 
     #[test]

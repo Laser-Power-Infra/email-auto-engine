@@ -167,6 +167,11 @@ pub struct Mailbox {
     /// flow "laserpower": mails of the Sent folder that went to one of these (To, Cc or Bcc) are sent to the API.
     #[serde(default)]
     pub sent_to: Vec<String>,
+    /// flow "laserpower": Inbox mails FROM one of these ("@laserpowerinfra.com" = our own people) that went to a
+    /// `sent_to` address are sent to the API too, as the Sent ones: a colleague's forward to the entry mailbox that
+    /// reached this mailbox (Puja, 24-Dec-26: Siemens' RFQ forwarded by delhi.marketing2@ never came, it was not in her Sent).
+    #[serde(default)]
+    pub relay_inbox_from: Vec<String>,
     /// flow "laserpower": Inbox mails whose subject fits one of these are saved under its name. The first that fits wins.
     #[serde(default)]
     pub categories: Vec<Category>,

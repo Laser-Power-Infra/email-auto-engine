@@ -304,6 +304,7 @@ For a mailbox with `flow = "laserpower"` the engine saves three kinds of mail, e
 |---|---|---|---|
 | a name from `categories`, for example `reverse_auction` | **Inbox** mails whose subject holds one of the category's words | yes | no |
 | `send_armouring` | **Sent** mails that went to one of the `sent_to` addresses (To, Cc or Bcc) | yes | yes, with their files |
+| `send_armouring` | **Inbox** mails that one of our own people sent to a `sent_to` address: a colleague's forward to the entry mailbox that reached this mailbox (Puja, 24-Dec-26). "Our own people": `relay_inbox_from`, by default the mailbox's own domain (`@laserpowerinfra.com`). The customer's own mail is not sent. The first look starts at the last two days' mails | yes | yes, with their files |
 
 Real time: only mails that arrive (Inbox) or are sent (Sent) after the engine's first start are read. A `since` date reads the past from that date on instead. Both folders are opened read-only.
 
