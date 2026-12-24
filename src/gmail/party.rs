@@ -22,41 +22,157 @@ as the party is not available in our system.\r\n\r\n";
 const ASK_NEW_PARTY: &str = "Dear Sir,\r\n\r\nWith reference to the trailing email enquiry, the party is currently not available in our \
 system. However, as this is a new party, kindly allocate the enquiry to one of our account holders for further processing.\r\n\r\n";
 const SIGNATURE: &str = "\r\nRegards,\r\nEnquiry Engine\r\n";
-/// Most characters of the trailing mail's text quoted under the question.
+/// Most characters of the forwarded mail's text in the plain-text copy of the question.
 const TRAIL_CHARS: usize = 20_000;
 
-/// The question's text: the flow's wording, what the mail says about the customer (flow 1 also the closest names of
-/// the list), then the trailing mail itself, quoted.
-fn question_text(row: &Value, new_party: bool, trail: &str) -> String {
+/// The flow's wording and what the mail says about the customer (flow 1 also the closest names of the list).
+fn question(row: &Value, new_party: bool) -> (&'static str, Vec<(&'static str, String)>) {
     let enquiry = &row["enquiry"];
     let problem = row["problems"].as_array().into_iter().flatten().filter_map(Value::as_str).find(|p| p.starts_with("party not in the list"));
     let written = problem.and_then(|p| p.strip_prefix("party not in the list: ")).unwrap_or("");
     let (written, closest) = written.split_once("; closest: ").unwrap_or((written, ""));
-    let wording = if new_party { ASK_NEW_PARTY } else { ASK_FORWARDER };
-    let mut text = format!("{wording}Party as written: {written}\r\nEmail: {}\r\n", enquiry["email"].as_str().unwrap_or("NA"));
+    let mut details = vec![("Party as written", written.to_string()), ("Email", enquiry["email"].as_str().unwrap_or("NA").to_string())];
     if let Some(subject) = enquiry["subject"].as_str() {
-        text += &format!("Subject: {}\r\n", squash(subject));
+        details.push(("Subject", squash(subject)));
     }
     if !closest.is_empty() && !new_party {
-        text += &format!("Closest names in our list: {closest}\r\n");
+        details.push(("Closest names in our list", closest.to_string()));
     }
-    text + SIGNATURE + trail
+    (if new_party { ASK_NEW_PARTY } else { ASK_FORWARDER }, details)
 }
 
-/// The trailing mail under the question: its From, Date and Subject, then its text, each line quoted with "> ".
-fn trail(mail: &db::ToAsk) -> String {
-    let body: String = mail.body_text.as_deref().unwrap_or("").chars().take(TRAIL_CHARS).collect();
-    let mut text = format!(
-        "\r\n---------- Trailing mail ----------\r\nFrom: {}\r\nDate: {}\r\nSubject: {}\r\n\r\n",
-        mail.sender,
-        mail.date.as_deref().unwrap_or(""),
-        squash(mail.subject.as_deref().unwrap_or(""))
-    );
-    for line in body.lines() {
-        text += format!("> {line}").trim_end();
-        text += "\r\n";
+/// A file of the forwarded mail, sent again as received; `cid` names a picture shown inside its body.
+struct File {
+    name: String,
+    ctype: String,
+    cid: Option<String>,
+    inline: bool,
+    data: Vec<u8>,
+}
+
+/// The forwarded mail as the question carries it: Gmail's header block, its HTML body, its files, and how many
+/// files were left out because they were too big to send again.
+#[derive(Default)]
+struct Forwarded {
+    header: Vec<(&'static str, String)>,
+    html: String,
+    files: Vec<File>,
+    left_out: usize,
+}
+
+/// Most bytes of files sent again: base64 makes them a third bigger, and Gmail takes 25 MB in all.
+const FILES_BYTES: usize = 18_000_000;
+
+/// Reads the mail as received. `date` is when it was sent, as the office reads it.
+fn forwarded(raw: &[u8], date: &str) -> Forwarded {
+    let Some(msg) = mail_parser::MessageParser::default().parse(raw) else { return Forwarded::default() };
+    let people = |list: Option<mail_parser::AddressList>| {
+        list.into_iter()
+            .flat_map(|l| {
+                l.mailboxes()
+                    .map(|m| match (m.name(), m.address()) {
+                        (Some(name), Some(address)) => format!("{name} <{address}>"),
+                        (name, address) => address.or(name).unwrap_or_default().to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut header = vec![("From", people(msg.from())), ("Date", date.to_string()), ("Subject", squash(msg.subject().unwrap_or("")))];
+    header.push(("To", people(msg.to())));
+    let cc = people(msg.cc());
+    if !cc.is_empty() {
+        header.push(("Cc", cc));
     }
+    // The same files the engine saves (fetch::parse): attachments, and pictures placed inside the body.
+    // shortcut: a mail attached to the mail goes again whole and its own files once more; rare, fix when seen
+    let mut files: Vec<File> = msg
+        .parts()
+        .filter(|p| p.is_attachment() || ((p.in_text_body() || p.in_html_body()) && !p.is_text()))
+        .enumerate()
+        .map(|(n, part)| File {
+            name: part.attachment_name().map(String::from).unwrap_or_else(|| format!("file{}", n + 1)),
+            ctype: part
+                .content_type()
+                .map(|c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream")))
+                .filter(|c| c.chars().all(|ch| ch.is_ascii_graphic()))
+                .unwrap_or_else(|| "application/octet-stream".into()),
+            cid: part.content_id().map(|id| id.trim_matches(['<', '>']).to_string()),
+            inline: false,
+            data: part.decoded().into_owned(),
+        })
+        .collect();
+    let html = inner_body(&msg.body_html(0).unwrap_or_default()).to_string();
+    // A picture the body shows (`cid:` in its HTML) goes next to the HTML; any other file is an attachment.
+    for file in &mut files {
+        file.inline = file.cid.as_ref().is_some_and(|cid| html.contains(&format!("cid:{cid}")));
+    }
+    let mut left_out = 0;
+    if files.iter().map(|f| f.data.len()).sum::<usize>() > FILES_BYTES {
+        left_out = files.len();
+        files.clear();
+    }
+    Forwarded { header, html, files, left_out }
+}
+
+/// What is between <body> and </body>, so the mail's own page does not sit inside ours.
+// shortcut: the mail's <style> in <head> is dropped, as Gmail does when it forwards
+fn inner_body(html: &str) -> &str {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<body").and_then(|at| lower[at..].find('>').map(|end| at + end + 1)).unwrap_or(0);
+    let end = lower.rfind("</body>").filter(|end| *end >= start).unwrap_or(html.len());
+    &html[start..end]
+}
+
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn left_out_note(count: usize) -> String {
+    format!("The {count} file(s) of this mail are too big to send again; they are in the original mail.")
+}
+
+/// The question as plain text, for mail programs that show no HTML: our part, then the forwarded mail's text.
+fn question_text(row: &Value, new_party: bool, mail: &Forwarded, body: &str) -> String {
+    let (wording, details) = question(row, new_party);
+    let mut text = wording.to_string();
+    for (label, value) in details {
+        text += &format!("{label}: {value}\r\n");
+    }
+    if mail.left_out > 0 {
+        text += &format!("\r\n{}\r\n", left_out_note(mail.left_out));
+    }
+    text += SIGNATURE;
+    text += "\r\n---------- Forwarded message ---------\r\n";
+    for (label, value) in &mail.header {
+        text += &format!("{label}: {value}\r\n");
+    }
+    text += "\r\n";
+    text += &body.chars().take(TRAIL_CHARS).collect::<String>();
     text
+}
+
+/// The question as Gmail shows it: our part, then the forwarded mail with its own formatting.
+fn question_html(row: &Value, new_party: bool, mail: &Forwarded) -> String {
+    let (wording, details) = question(row, new_party);
+    let mut html = String::from("<div dir=\"ltr\">");
+    for paragraph in wording.split("\r\n\r\n").filter(|p| !p.trim().is_empty()) {
+        html += &format!("<p>{}</p>", escaped(paragraph));
+    }
+    html += "<ul>";
+    for (label, value) in details {
+        html += &format!("<li><b>{label}:</b> {}</li>", escaped(&value));
+    }
+    html += "</ul>";
+    if mail.left_out > 0 {
+        html += &format!("<p>{}</p>", left_out_note(mail.left_out));
+    }
+    html += "<p>Regards,<br>Enquiry Engine</p></div><br><div class=\"gmail_quote\"><div dir=\"ltr\" class=\"gmail_attr\">---------- Forwarded message ---------<br>";
+    for (label, value) in &mail.header {
+        html += &format!("{label}: {}<br>", escaped(value));
+    }
+    html + "</div><br><br>" + &mail.html + "</div>"
 }
 
 /// Flow 2: the enquiry came in through one of the shared inboxes, so the party is new to everyone: a mail of the
@@ -73,9 +189,29 @@ fn encoded(text: &str) -> String {
     format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(squash(text)))
 }
 
-/// The reply mail, as SMTP sends it. Base64 lines never start with a dot, so the body needs no escaping.
+/// One MIME part, base64 lines. Base64 lines never start with a dot, so SMTP needs no escaping.
+fn part(boundary: &str, headers: &str, data: &[u8]) -> String {
+    let mut text = format!("--{boundary}\r\n{headers}Content-Transfer-Encoding: base64\r\n\r\n");
+    for line in base64::engine::general_purpose::STANDARD.encode(data).as_bytes().chunks(76) {
+        text += std::str::from_utf8(line).unwrap_or_default();
+        text += "\r\n";
+    }
+    text
+}
+
+fn file_part(boundary: &str, file: &File) -> String {
+    let name = if file.name.is_ascii() { file.name.replace(|c: char| c == '"' || c.is_ascii_control(), "") } else { encoded(&file.name) };
+    let mut headers = format!("Content-Type: {}; name=\"{name}\"\r\n", file.ctype);
+    headers += &format!("Content-Disposition: {}; filename=\"{name}\"\r\n", if file.inline { "inline" } else { "attachment" });
+    if let Some(cid) = file.cid.as_deref().filter(|cid| cid.chars().all(|c| c.is_ascii_graphic())) {
+        headers += &format!("Content-ID: <{cid}>\r\n");
+    }
+    part(boundary, &headers, &file.data)
+}
+
+/// The reply mail, as SMTP sends it: text and HTML, the pictures the HTML shows, then the attachments.
 #[allow(clippy::too_many_arguments)]
-fn message(from: &str, to: &str, cc: Option<&str>, subject: &str, in_reply_to: Option<&str>, message_id: &str, date: &str, text: &str) -> String {
+fn message(from: &str, to: &str, cc: Option<&str>, subject: &str, in_reply_to: Option<&str>, message_id: &str, date: &str, text: &str, html: &str, files: &[File]) -> String {
     let subject = if subject.trim().to_ascii_lowercase().starts_with("re:") { squash(subject) } else { format!("Re: {}", squash(subject)) };
     let mut mail = format!("From: Enquiry Engine <{from}>\r\nTo: <{to}>\r\n");
     if let Some(cc) = cc {
@@ -85,13 +221,22 @@ fn message(from: &str, to: &str, cc: Option<&str>, subject: &str, in_reply_to: O
     if let Some(id) = in_reply_to {
         mail += &format!("In-Reply-To: <{id}>\r\nReferences: <{id}>\r\n");
     }
-    mail += "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n";
-    let body = base64::engine::general_purpose::STANDARD.encode(text);
-    for line in body.as_bytes().chunks(76) {
-        mail += std::str::from_utf8(line).unwrap_or_default();
-        mail += "\r\n";
+    // "=_" cannot occur in base64 text, so no part's content can hold a boundary line.
+    let [mixed, related, alternative] = ["mixed", "related", "alternative"].map(|kind| format!("=_{kind}_{message_id}"));
+    mail += &format!("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{mixed}\"\r\n\r\n");
+    mail += &format!("--{mixed}\r\nContent-Type: multipart/related; boundary=\"{related}\"\r\n\r\n");
+    mail += &format!("--{related}\r\nContent-Type: multipart/alternative; boundary=\"{alternative}\"\r\n\r\n");
+    mail += &part(&alternative, "Content-Type: text/plain; charset=utf-8\r\n", text.as_bytes());
+    mail += &part(&alternative, "Content-Type: text/html; charset=utf-8\r\n", html.as_bytes());
+    mail += &format!("--{alternative}--\r\n");
+    for file in files.iter().filter(|f| f.inline) {
+        mail += &file_part(&related, file);
     }
-    mail
+    mail += &format!("--{related}--\r\n");
+    for file in files.iter().filter(|f| !f.inline) {
+        mail += &file_part(&mixed, file);
+    }
+    mail + &format!("--{mixed}--\r\n")
 }
 
 /// One SMTP answer (all its lines); an error unless it starts with `code`.
@@ -252,8 +397,11 @@ pub fn run(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
             Some(person) => (person, None),
             None => (mail.sender.as_str(), Some(cc).filter(|cc| !cc.eq_ignore_ascii_case(&mail.sender))),
         };
-        let body = question_text(&row, new_party.is_some(), &trail(&mail));
-        let text = message(&mb.address, to, cc, mail.subject.as_deref().unwrap_or(""), mail.message_id.as_deref(), &message_id, &date, &body);
+        let original = forwarded(&mail.raw, mail.date.as_deref().unwrap_or(""));
+        let body = question_text(&row, new_party.is_some(), &original, mail.body_text.as_deref().unwrap_or(""));
+        let html = question_html(&row, new_party.is_some(), &original);
+        let subject = mail.subject.as_deref().unwrap_or("");
+        let text = message(&mb.address, to, cc, subject, mail.message_id.as_deref(), &message_id, &date, &body, &html, &original.files);
         let recipients: Vec<&str> = std::iter::once(to).chain(cc).collect();
         send(&host, &mb.address, &password, &recipients, &text)?;
         db::asked(db, mail.id, &message_id)?;
@@ -269,34 +417,64 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_question_as_a_reply_on_the_thread() {
+    fn the_question_forwards_the_mail_with_its_formatting_and_files() {
         let row = json!({"enquiry": {"email": "udaydesai@sudhirpower.com", "subject": "Enquiry - Cable"},
             "problems": ["party not in the list: udaydesai@sudhirpower.com; closest: SUDHIR CEMENT PIPE INDUSTRIES PVT. LTD., SUDHIR POWER PROJECTS LIMITED"]});
-        let asked = db::ToAsk {
-            id: 1123, mailbox: "entry@gmail.com".into(), sender: "puja@us.com".into(), subject: Some("Fwd: Enquiry - Cable".into()), message_id: None,
-            row: row.to_string(), body_text: Some("Dear Touhid, please register.\n\nKindly quote 2 km 3C x 300".into()), date: Some("22 Dec 2026, 17:46".into()),
-        };
-        let text = question_text(&row, false, &trail(&asked));
+        // The mail as received: HTML with a picture inside it, and a PDF.
+        let raw = "From: Puja <puja@us.com>\r\nTo: entry@gmail.com\r\nCc: Touhid <enquiry@us.com>\r\nSubject: Fwd: Enquiry - Cable\r\n\
+            MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+            --m\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n\
+            --r\r\nContent-Type: multipart/alternative; boundary=\"a\"\r\n\r\n\
+            --a\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nDear Touhid, please register.\r\n\r\nKindly quote 2 km 3C x 300\r\n\
+            --a\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><head><style>p{}</style></head><body><p>Dear Touhid, <b>please register</b>.</p><img src=\"cid:logo1\"></body></html>\r\n\
+            --a--\r\n\
+            --r\r\nContent-Type: image/png\r\nContent-ID: <logo1>\r\nContent-Disposition: inline; filename=\"logo.png\"\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n\
+            --r--\r\n\
+            --m\r\nContent-Type: application/pdf; name=\"Spec.pdf\"\r\nContent-Disposition: attachment; filename=\"Spec.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n\
+            --m--\r\n";
+        let original = forwarded(raw.as_bytes(), "22 Dec 2026, 17:46");
+        assert_eq!(original.header[0], ("From", "Puja <puja@us.com>".to_string()));
+        assert_eq!(original.header[3], ("To", "entry@gmail.com".to_string()));
+        assert_eq!(original.header[4], ("Cc", "Touhid <enquiry@us.com>".to_string()));
+        assert_eq!(original.html, "<p>Dear Touhid, <b>please register</b>.</p><img src=\"cid:logo1\">");
+        let files: Vec<_> = original.files.iter().map(|f| (f.name.as_str(), f.ctype.as_str(), f.cid.as_deref(), f.inline)).collect();
+        assert_eq!(files, [("logo.png", "image/png", Some("logo1"), true), ("Spec.pdf", "application/pdf", None, false)]);
+
+        let text = question_text(&row, false, &original, "Dear Touhid, please register.\n\nKindly quote 2 km 3C x 300");
         assert!(text.starts_with("Dear Sir/Madam,\r\n\r\nPlease arrange to open a party code for this trailing mail enquiry, as the party is not available in our system.\r\n"));
         assert!(text.contains("Party as written: udaydesai@sudhirpower.com\r\nEmail: udaydesai@sudhirpower.com\r\nSubject: Enquiry - Cable\r\n"));
         assert!(text.contains("Closest names in our list: SUDHIR CEMENT PIPE INDUSTRIES PVT. LTD., SUDHIR POWER PROJECTS LIMITED"));
-        // The trailing mail comes after the signature, quoted.
-        assert!(text.contains("Enquiry Engine\r\n\r\n---------- Trailing mail ----------\r\nFrom: puja@us.com\r\nDate: 22 Dec 2026, 17:46\r\nSubject: Fwd: Enquiry - Cable\r\n\r\n> Dear Touhid, please register.\r\n>\r\n> Kindly quote 2 km 3C x 300\r\n"));
+        assert!(text.contains("Enquiry Engine\r\n\r\n---------- Forwarded message ---------\r\nFrom: Puja <puja@us.com>\r\nDate: 22 Dec 2026, 17:46\r\nSubject: Fwd: Enquiry - Cable\r\n"));
+        assert!(text.ends_with("\r\n\r\nDear Touhid, please register.\n\nKindly quote 2 km 3C x 300"));
+        let html = question_html(&row, false, &original);
+        assert!(html.starts_with("<div dir=\"ltr\"><p>Dear Sir/Madam,</p><p>Please arrange to open a party code"));
+        assert!(html.contains("<li><b>Email:</b> udaydesai@sudhirpower.com</li>"));
+        assert!(html.contains("---------- Forwarded message ---------<br>From: Puja &lt;puja@us.com&gt;<br>"));
+        assert!(html.ends_with("<p>Dear Touhid, <b>please register</b>.</p><img src=\"cid:logo1\"></div>"));
         // Flow 2: Aniruddha's wording, without the closest names.
-        let new_party = question_text(&row, true, "");
+        let new_party = question_text(&row, true, &original, "");
         assert!(new_party.starts_with("Dear Sir,\r\n\r\nWith reference to the trailing email enquiry, the party is currently not available in our system. However, as this is a new party, kindly allocate the enquiry to one of our account holders for further processing.\r\n"));
         assert!(!new_party.contains("Closest names"));
 
-        let mail = message("entry@gmail.com", "puja@us.com", Some("enquiry@us.com"), "Fwd: Enquiry - Cable", Some("orig@mail.gmail.com"), "party.1.2@gmail.com", "Wed, 23 Dec 2026 10:00:00 +0000", &text);
+        let mail = message("entry@gmail.com", "puja@us.com", Some("enquiry@us.com"), "Fwd: Enquiry - Cable", Some("orig@mail.gmail.com"), "party.1.2@gmail.com", "Wed, 23 Dec 2026 10:00:00 +0000", &text, &html, &original.files);
         for header in ["To: <puja@us.com>\r\n", "Cc: <enquiry@us.com>\r\n", "In-Reply-To: <orig@mail.gmail.com>\r\n", "References: <orig@mail.gmail.com>\r\n", "Message-ID: <party.1.2@gmail.com>\r\n"] {
             assert!(mail.contains(header), "{header}");
         }
-        // The subject is "Re: ..." and the whole mail reads back as sent.
+        assert!(mail.contains("Content-ID: <logo1>\r\n"));
+        // The subject is "Re: ...", and the whole mail reads back as sent: text, HTML and both files.
         let parsed = crate::fetch::parse(mail.as_bytes()).unwrap();
         assert_eq!(parsed.subject.as_deref(), Some("Re: Fwd: Enquiry - Cable"));
         assert_eq!(parsed.body_text.as_deref().map(|b| b.replace("\r\n", "\n")), Some(text.replace("\r\n", "\n")));
+        assert_eq!(parsed.body_html.as_deref(), Some(html.as_str()));
         assert_eq!(parsed.in_reply_to.as_deref(), Some("orig@mail.gmail.com"));
+        let sent: Vec<_> = parsed.attachments.iter().map(|a| (a.filename.as_deref(), a.data.len())).collect();
+        assert_eq!(sent, [(Some("logo.png"), 8), (Some("Spec.pdf"), 8)]);
         assert!(mail.lines().all(|line| !line.starts_with('.')));
+
+        // Files too big to send again: left out, and the mail says so.
+        let too_big = forwarded(&raw.replace("JVBERi0xLjQ=", &"QUFB".repeat(FILES_BYTES / 3 + 1)).into_bytes(), "");
+        assert!(too_big.files.is_empty() && too_big.left_out == 2);
+        assert!(question_html(&row, false, &too_big).contains("The 2 file(s) of this mail are too big to send again"));
     }
 
     #[test]

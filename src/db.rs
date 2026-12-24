@@ -448,17 +448,19 @@ pub struct ToAsk {
     /// For the trailing mail under the question: its text, and when it was sent ("DD Mon YYYY, HH:MM", office clock).
     pub body_text: Option<String>,
     pub date: Option<String>,
+    /// The mail as received, forwarded under the question with its formatting and files.
+    pub raw: Vec<u8>,
 }
 
 pub fn to_ask(db: &mut Client) -> Result<Vec<ToAsk>> {
     let rows = db.query(
-        "SELECT id, mailbox, sender, subject, message_id, entry_proposed::text, body_text, to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY, HH24:MI')
+        "SELECT id, mailbox, sender, subject, message_id, entry_proposed::text, body_text, to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY, HH24:MI'), raw
          FROM emails WHERE write_state = 'ask_party' AND entry_proposed IS NOT NULL ORDER BY sent_at NULLS LAST, id LIMIT 20",
         &[],
     )?;
     Ok(rows
         .iter()
-        .map(|r| ToAsk { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), row: r.get(5), body_text: r.get(6), date: r.get(7) })
+        .map(|r| ToAsk { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), row: r.get(5), body_text: r.get(6), date: r.get(7), raw: r.get(8) })
         .collect())
 }
 
