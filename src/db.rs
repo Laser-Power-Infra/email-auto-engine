@@ -174,6 +174,7 @@ pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[
 }
 
 /// A saved mail whose WhatsApp message still has to go.
+#[derive(Clone)]
 pub struct ToTell {
     pub id: i64,
     pub sender: String,
@@ -186,13 +187,16 @@ pub struct ToTell {
     pub links: Vec<(String, Option<String>)>,
 }
 
-/// The saved mails of this mailbox and category that were not told on WhatsApp yet, oldest first.
+/// The saved mails of this mailbox and category that were not told on WhatsApp yet, oldest first. Only mails of the
+/// last day: switching a group on (or back on) never sends old mails to it.
+// shortcut: a mail the engine could not tell for a whole day (engine or queue down) is never told; mark-and-resend by hand
 pub fn to_tell(db: &mut Client, mailbox: &str, category: &str) -> Result<Vec<ToTell>> {
     let rows = db.query(
         "SELECT id, sender, subject, to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY, HH24:MI'), raw,
                 (SELECT json_agg(json_build_array(coalesce(filename, ''), drive_link) ORDER BY a.id)::text FROM attachments a WHERE a.email_id = e.id)
          FROM emails e
          WHERE mailbox = $1 AND category = $2 AND status = 'saved' AND notified_at IS NULL
+           AND coalesce(sent_at, created_at) > now() - interval '1 day'
          ORDER BY sent_at NULLS LAST, id LIMIT 5",
         &[&mailbox, &category],
     )?;

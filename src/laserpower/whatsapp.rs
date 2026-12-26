@@ -92,8 +92,9 @@ fn after_label(text: &str, labels: &[&str]) -> Option<String> {
     })
 }
 
-/// The mail as WhatsApp documents: first its PDF print, with the details as caption, then each attached PDF.
-/// Files that cannot go (not a PDF, or too big) are named in the caption with their Drive link.
+/// The mail as WhatsApp documents: its attached PDFs, the first with the details as caption, the others with their
+/// name; a mail without one goes as its PDF print with the caption. Files that cannot go (not a PDF, or too big) are
+/// named in the caption with their Drive link.
 pub fn documents(category: &str, to: &WhatsappTo, mailbox: &str, mail: &ToTell) -> Vec<Value> {
     let Some(parsed) = crate::fetch::parse(&mail.raw) else { return vec![message(category, to, mail)] };
     let mut caption = text(category, mail);
@@ -104,14 +105,14 @@ pub fn documents(category: &str, to: &WhatsappTo, mailbox: &str, mail: &ToTell) 
     if let Some(nit) = after_label(&both, &["nit no", "nit number", "nit :"]) {
         caption += &format!("\n*NIT:* {nit}");
     }
-    if parsed.body_text.as_deref().unwrap_or("").trim().chars().count() < SHORT_BODY {
-        caption += "\nDetails are in the attached file.";
-    }
     let files: Vec<_> = parsed.attachments.iter().filter(|file| crate::gmail::analyse::carried(file)).collect();
     let is_pdf = |file: &&crate::fetch::Attachment| {
         file.content_type.as_deref() == Some("application/pdf") || file.filename.as_deref().is_some_and(|name| name.to_ascii_lowercase().ends_with(".pdf"))
     };
     let (sent, linked): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| is_pdf(file) && fits(file.data.len()));
+    if !sent.is_empty() && parsed.body_text.as_deref().unwrap_or("").trim().chars().count() < SHORT_BODY {
+        caption += "\nDetails are in the attached file.";
+    }
     if !linked.is_empty() {
         caption += "\n*Files:*";
         for file in linked {
@@ -120,14 +121,19 @@ pub fn documents(category: &str, to: &WhatsappTo, mailbox: &str, mail: &ToTell) 
             caption += &format!("\n{name}: {link}");
         }
     }
-    let print = crate::gmail::print::pdf(mailbox, &parsed);
-    let print_name = crate::gmail::sheet::print_name(mail.subject.as_deref().unwrap_or("mail"));
-    let mut messages = vec![envelope(to, mail.id, 0, caption, Some((&print_name, &print)))];
-    for (n, file) in sent.iter().enumerate() {
-        let name = file.filename.as_deref().unwrap_or("file.pdf");
-        messages.push(envelope(to, mail.id, n as u16 + 1, name.to_string(), Some((name, &file.data))));
+    if sent.is_empty() {
+        let print = crate::gmail::print::pdf(mailbox, &parsed);
+        let print_name = crate::gmail::sheet::print_name(mail.subject.as_deref().unwrap_or("mail"));
+        return vec![envelope(to, mail.id, 0, caption, Some((&print_name, &print)))];
     }
-    messages
+    let mut caption = Some(caption);
+    sent.iter()
+        .enumerate()
+        .map(|(n, file)| {
+            let name = file.filename.as_deref().unwrap_or("file.pdf");
+            envelope(to, mail.id, n as u16 + 1, caption.take().unwrap_or_else(|| name.to_string()), Some((name, &file.data)))
+        })
+        .collect()
 }
 
 /// The queue's web API, from its address "amqps://user:password@host/vhost": (https address of the host, vhost, login header).
@@ -231,23 +237,34 @@ mod tests {
             id: 1075, sender: "procurementdept@wbsedcl.in".into(), subject: Some("Order through e-Tender followed by Reverse Auction".into()), date: Some("21 Dec 2026, 12:10".into()),
             raw: raw.to_vec(), links: vec![("43 (8).pdf".into(), Some("https://drive.google.com/a".into())), ("BOQ.xls".into(), Some("https://drive.google.com/b".into()))],
         };
+        // One message: the attached PDF, with the details as caption; no print.
         let sent = documents("reverse_auction", &to, "puja@us.com", &mail);
-        assert_eq!(sent.len(), 2);
-        assert_eq!(sent[0]["id"], "6c617372-0000-4000-8000-000000000433");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["id"], "6c617372-0001-4000-8000-000000000433");
         assert_eq!(sent[0]["type"], "whatsapp_document");
-        assert_eq!(sent[0]["file_name"], "Gmail - Order through e-Tender followed by Reverse Auction.pdf");
-        let print = base64::engine::general_purpose::STANDARD.decode(sent[0]["file_base64"].as_str().unwrap()).unwrap();
-        assert!(print.starts_with(b"%PDF"));
+        assert_eq!((&sent[0]["file_name"], &sent[0]["file_base64"]), (&json!("43 (8).pdf"), &json!("JVBERi0xLjQK")));
         assert_eq!(
             sent[0]["text"],
             "*Reverse Auction mail*\n*Subject:* Order through e-Tender followed by Reverse Auction\n*From:* procurementdept@wbsedcl.in\n*Date:* 21 Dec 2026, 12:10\n\
              Details are in the attached file.\n*Files:*\nBOQ.xls: https://drive.google.com/b"
         );
-        assert_eq!(sent[1]["id"], "6c617372-0001-4000-8000-000000000433");
-        assert_eq!(sent[1]["text"], "43 (8).pdf");
-        assert_eq!((&sent[1]["file_name"], &sent[1]["file_base64"]), (&json!("43 (8).pdf"), &json!("JVBERi0xLjQK")));
         // Exactly the fields the notification service knows.
-        assert_eq!(sent[1].as_object().unwrap().len(), 9);
+        assert_eq!(sent[0].as_object().unwrap().len(), 9);
+        // Two attached PDFs: the caption on the first, the second with its name.
+        let two = String::from_utf8(raw.to_vec()).unwrap().replace("BOQ.xls", "Spec.pdf").replace("application/vnd.ms-excel", "application/pdf");
+        let sent = documents("reverse_auction", &to, "puja@us.com", &ToTell { raw: two.into_bytes(), ..mail.clone() });
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0]["text"].as_str().unwrap().starts_with("*Reverse Auction mail*") && !sent[0]["text"].as_str().unwrap().contains("*Files:*"));
+        assert_eq!((&sent[1]["text"], &sent[1]["file_name"]), (&json!("Spec.pdf"), &json!("Spec.pdf")));
+        // No attached PDF (only the Excel sheet): the mail's print, with the caption and the sheet's link.
+        let no_pdf = String::from_utf8(raw.to_vec()).unwrap().replace("43 (8).pdf", "notes.txt").replace("application/pdf", "text/plain");
+        let sent = documents("reverse_auction", &to, "puja@us.com", &ToTell { raw: no_pdf.into_bytes(), ..mail.clone() });
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["id"], "6c617372-0000-4000-8000-000000000433");
+        assert_eq!(sent[0]["file_name"], "Gmail - Order through e-Tender followed by Reverse Auction.pdf");
+        let print = base64::engine::general_purpose::STANDARD.decode(sent[0]["file_base64"].as_str().unwrap()).unwrap();
+        assert!(print.starts_with(b"%PDF"));
+        assert!(sent[0]["text"].as_str().unwrap().ends_with("*Files:*\nnotes.txt: (not on Drive)\nBOQ.xls: https://drive.google.com/b"));
         // Size: the queue takes about 15 MB of PDF in one message; a bigger one goes as its link.
         assert!(fits(15_000_000) && !fits(16_000_000) && !fits(MAX_PDF_BYTES + 1));
         // Gmail's print name of a long subject (mail 309): cut to 150 characters, still a .pdf.
