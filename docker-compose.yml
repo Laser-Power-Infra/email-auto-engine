@@ -54,3 +54,4 @@ services:
 networks:
   infra:
     external: true
+
