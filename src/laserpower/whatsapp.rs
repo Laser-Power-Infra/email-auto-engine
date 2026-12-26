@@ -27,7 +27,7 @@ fn text(category: &str, mail: &ToTell) -> String {
 
 /// The message as the notification service reads it (its readme, "Publish"). Anything else in it is dropped there.
 /// `part` 0 is the mail, 1, 2 … its files: the same id every time for the same message, so a repeat on the queue is dropped.
-fn envelope(to: &WhatsappTo, mail_id: i64, part: u16, text: String, document: Option<(&str, &str, &[u8])>) -> Value {
+fn envelope(to: &WhatsappTo, mail_id: i64, part: u16, text: String, document: Option<(&str, &[u8])>) -> Value {
     let mut message = json!({
         "id": format!("6c617372-{part:04x}-4000-8000-{mail_id:012x}"),
         "version": 1,
@@ -37,8 +37,11 @@ fn envelope(to: &WhatsappTo, mail_id: i64, part: u16, text: String, document: Op
         "recipient": { "to": to.to },
         "text": text,
     });
-    if let Some((file_name, mimetype, data)) = document {
-        message["document"] = json!({"file_name": short_name(file_name), "mimetype": mimetype, "base64": base64::engine::general_purpose::STANDARD.encode(data)});
+    // The file itself goes with the message (file_base64): the print has no link anyone may open. WhatsApp works out
+    // the kind of file from the name's extension.
+    if let Some((file_name, data)) = document {
+        message["file_name"] = short_name(file_name).into();
+        message["file_base64"] = base64::engine::general_purpose::STANDARD.encode(data).into();
     }
     message
 }
@@ -119,10 +122,10 @@ pub fn documents(category: &str, to: &WhatsappTo, mailbox: &str, mail: &ToTell) 
     }
     let print = crate::gmail::print::pdf(mailbox, &parsed);
     let print_name = crate::gmail::sheet::print_name(mail.subject.as_deref().unwrap_or("mail"));
-    let mut messages = vec![envelope(to, mail.id, 0, caption, Some((&print_name, "application/pdf", &print)))];
+    let mut messages = vec![envelope(to, mail.id, 0, caption, Some((&print_name, &print)))];
     for (n, file) in sent.iter().enumerate() {
         let name = file.filename.as_deref().unwrap_or("file.pdf");
-        messages.push(envelope(to, mail.id, n as u16 + 1, name.to_string(), Some((name, "application/pdf", &file.data))));
+        messages.push(envelope(to, mail.id, n as u16 + 1, name.to_string(), Some((name, &file.data))));
     }
     messages
 }
@@ -232,9 +235,8 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0]["id"], "6c617372-0000-4000-8000-000000000433");
         assert_eq!(sent[0]["type"], "whatsapp_document");
-        assert_eq!(sent[0]["document"]["file_name"], "Gmail - Order through e-Tender followed by Reverse Auction.pdf");
-        assert_eq!(sent[0]["document"]["mimetype"], "application/pdf");
-        let print = base64::engine::general_purpose::STANDARD.decode(sent[0]["document"]["base64"].as_str().unwrap()).unwrap();
+        assert_eq!(sent[0]["file_name"], "Gmail - Order through e-Tender followed by Reverse Auction.pdf");
+        let print = base64::engine::general_purpose::STANDARD.decode(sent[0]["file_base64"].as_str().unwrap()).unwrap();
         assert!(print.starts_with(b"%PDF"));
         assert_eq!(
             sent[0]["text"],
@@ -243,9 +245,9 @@ mod tests {
         );
         assert_eq!(sent[1]["id"], "6c617372-0001-4000-8000-000000000433");
         assert_eq!(sent[1]["text"], "43 (8).pdf");
-        assert_eq!(sent[1]["document"], json!({"file_name": "43 (8).pdf", "mimetype": "application/pdf", "base64": "JVBERi0xLjQK"}));
+        assert_eq!((&sent[1]["file_name"], &sent[1]["file_base64"]), (&json!("43 (8).pdf"), &json!("JVBERi0xLjQK")));
         // Exactly the fields the notification service knows.
-        assert_eq!(sent[1].as_object().unwrap().len(), 8);
+        assert_eq!(sent[1].as_object().unwrap().len(), 9);
         // Size: the queue takes about 15 MB of PDF in one message; a bigger one goes as its link.
         assert!(fits(15_000_000) && !fits(16_000_000) && !fits(MAX_PDF_BYTES + 1));
         // Gmail's print name of a long subject (mail 309): cut to 150 characters, still a .pdf.
