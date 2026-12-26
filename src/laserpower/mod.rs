@@ -39,7 +39,8 @@ fn words(text: &str) -> String {
 fn category<'a>(list: &'a [Category], subject: &str, sender: &str) -> Option<&'a str> {
     let subject = words(subject);
     let sender = sender.to_lowercase();
-    let fits = |c: &&Category| c.words.iter().any(|word| subject.contains(&words(word))) && !c.not_from.iter().any(|text| sender.contains(&text.trim().to_lowercase()));
+    let has = |list: &[String]| list.iter().any(|word| subject.contains(&words(word)));
+    let fits = |c: &&Category| has(&c.words) && !has(&c.not_words) && !c.not_from.iter().any(|text| sender.contains(&text.trim().to_lowercase()));
     list.iter().find(fits).map(|c| c.name.as_str())
 }
 
@@ -246,11 +247,16 @@ fn tell(queue: &Whatsapp, mb: &Mailbox, db: &mut postgres::Client) -> Result<usi
         let url = std::env::var(&queue.queue_url_env).map_err(|_| format!("{} is not set (put it in .env)", queue.queue_url_env))?;
         let agent = http_agent();
         for mail in waiting {
-            whatsapp::publish(&agent, &url, &whatsapp::message(&category.name, to, &mail))?;
+            let messages = if to.pdf { whatsapp::documents(&category.name, to, &mb.address, &mail) } else { vec![whatsapp::message(&category.name, to, &mail)] };
+            // shortcut: if the queue refuses a later file, the earlier ones go again next cycle with the same ids and
+            // the notification service drops the repeats
+            for message in &messages {
+                whatsapp::publish(&agent, &url, message)?;
+            }
             // shortcut: if this mark cannot be saved the message goes on the queue again next cycle, with the same id,
             // and the notification service drops a repeated id
             db::told(db, mail.id)?;
-            println!("    [mail {}] WhatsApp message on the queue, {} from {} to {}: {}", mail.id, category.name, to.sender, to.to, mail.subject.as_deref().unwrap_or("(no subject)"));
+            println!("    [mail {}] WhatsApp message(s) on the queue: {}, {} from {} to {}: {}", mail.id, messages.len(), category.name, to.sender, to.to, mail.subject.as_deref().unwrap_or("(no subject)"));
             told += 1;
         }
     }
@@ -424,7 +430,7 @@ mod tests {
     fn category_by_the_words_of_the_subject() {
         let list: Vec<Category> = [("reverse_auction", vec!["RA", "Reverse Auction", "Auction"]), ("tender_clarification", vec!["Clarification", "Required document"])]
             .into_iter()
-            .map(|(name, words)| Category { name: name.into(), words: words.into_iter().map(String::from).collect(), not_from: vec!["SuperProcure".into()], whatsapp: None })
+            .map(|(name, words)| Category { name: name.into(), words: words.into_iter().map(String::from).collect(), not_from: vec!["SuperProcure".into()], not_words: vec!["payment".into(), "bill".into()], whatsapp: None })
             .collect();
         let of = |subject: &str| category(&list, subject, "Brpl.Eauction@reliancegroupindia.com");
         // Real subjects of the mailbox.
@@ -439,6 +445,8 @@ mod tests {
         assert_eq!(of("Re: Required  document for procurement of 1.1 kV Aux Power"), Some("tender_clarification"));
         // Whole words only, capitals do not matter.
         assert_eq!(of("Fwd: ra-2 for bid 8322783"), Some("reverse_auction"));
+        // Mail 1117 of 22 Dec 2026: "RA" is a running-account bill here, and "payment" says so.
+        assert_eq!(of("Process payment of Sohel Sk. RA-05 & Mallick Electrical RA-06"), None);
         assert_eq!(of("Rate Contract for supply of different size of AB Cable"), None);
         assert_eq!(of("Mail from Brpl Eauction"), None);
         assert_eq!(of("Document required"), None);

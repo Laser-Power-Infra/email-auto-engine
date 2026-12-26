@@ -15,25 +15,116 @@ fn title(category: &str) -> String {
     category.split('_').filter(|w| !w.is_empty()).map(word).collect::<Vec<_>>().join(" ")
 }
 
-/// The message as the notification service reads it (its readme, "Publish"). Anything else in it is dropped there.
-pub fn message(category: &str, to: &WhatsappTo, mail: &ToTell) -> Value {
-    let text = format!(
+fn text(category: &str, mail: &ToTell) -> String {
+    format!(
         "*{} mail*\n*Subject:* {}\n*From:* {}\n*Date:* {}",
         title(category),
         mail.subject.as_deref().unwrap_or("(no subject)"),
         mail.sender,
         mail.date.as_deref().unwrap_or("(no date)")
-    );
-    json!({
-        // The same id every time for the same mail: if a message is put on the queue twice, the service drops the repeat.
-        "id": format!("6c617372-0000-4000-8000-{:012x}", mail.id),
+    )
+}
+
+/// The message as the notification service reads it (its readme, "Publish"). Anything else in it is dropped there.
+/// `part` 0 is the mail, 1, 2 … its files: the same id every time for the same message, so a repeat on the queue is dropped.
+fn envelope(to: &WhatsappTo, mail_id: i64, part: u16, text: String, document: Option<(&str, &str, &[u8])>) -> Value {
+    let mut message = json!({
+        "id": format!("6c617372-{part:04x}-4000-8000-{mail_id:012x}"),
         "version": 1,
         "notification_platform": "whatsapp",
-        "type": "whatsapp_text",
+        "type": if document.is_some() { "whatsapp_document" } else { "whatsapp_text" },
         "sender": to.sender,
         "recipient": { "to": to.to },
         "text": text,
+    });
+    if let Some((file_name, mimetype, data)) = document {
+        message["document"] = json!({"file_name": short_name(file_name), "mimetype": mimetype, "base64": base64::engine::general_purpose::STANDARD.encode(data)});
+    }
+    message
+}
+
+/// A file name WhatsApp shows whole and the notification service takes (at most 255): 150 characters, extension kept.
+fn short_name(name: &str) -> String {
+    const MOST: usize = 150;
+    if name.chars().count() <= MOST {
+        return name.to_string();
+    }
+    let (stem, extension) = name.rsplit_once('.').filter(|(_, ext)| ext.len() <= 5).map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
+    let stem: String = stem.chars().take(MOST - extension.chars().count()).collect();
+    format!("{}{extension}", stem.trim_end())
+}
+
+pub fn message(category: &str, to: &WhatsappTo, mail: &ToTell) -> Value {
+    envelope(to, mail.id, 0, text(category, mail), None)
+}
+
+/// Largest PDF sent as a file; a bigger one goes as its Drive link.
+const MAX_PDF_BYTES: usize = 20_000_000;
+/// Largest request the queue's web API takes (RabbitMQ `management.http.max_body_size`, 20 MiB unless raised).
+/// base64 makes a file a third bigger, so today a PDF over about 15 MB also goes as its link.
+const QUEUE_BODY_BYTES: usize = 20 * 1024 * 1024;
+
+/// Whether a file of this size, as base64 in one queue message with its caption, still goes through the queue.
+fn fits(bytes: usize) -> bool {
+    bytes <= MAX_PDF_BYTES && bytes.div_ceil(3) * 4 + 64 * 1024 < QUEUE_BODY_BYTES
+}
+/// A mail with less text than this says nothing itself ("Please find the attachment"): its file carries it.
+const SHORT_BODY: usize = 100;
+
+/// The text after the first of `labels` (any capitals) that holds a digit: "Auction No:- 4000003233" -> "4000003233".
+fn after_label(text: &str, labels: &[&str]) -> Option<String> {
+    let text = crate::gmail::sheet::squash(text);
+    let lower = text.to_ascii_lowercase();
+    labels.iter().find_map(|label| {
+        lower.match_indices(label).find_map(|(at, _)| {
+            let rest = &text[at + label.len()..];
+            // A whole label: "auction no" is not the start of "auction notice".
+            if label.ends_with(char::is_alphanumeric) && rest.starts_with(char::is_alphanumeric) {
+                return None;
+            }
+            let rest = rest.trim_start_matches([':', '-', '.', ' ', '#']);
+            let token = rest.split([' ', ';', ',', '|']).next()?.split("--").next()?.trim_end_matches(['_', '.', ',', ':', ')']);
+            token.chars().any(|c| c.is_ascii_digit()).then(|| token.to_string())
+        })
     })
+}
+
+/// The mail as WhatsApp documents: first its PDF print, with the details as caption, then each attached PDF.
+/// Files that cannot go (not a PDF, or too big) are named in the caption with their Drive link.
+pub fn documents(category: &str, to: &WhatsappTo, mailbox: &str, mail: &ToTell) -> Vec<Value> {
+    let Some(parsed) = crate::fetch::parse(&mail.raw) else { return vec![message(category, to, mail)] };
+    let mut caption = text(category, mail);
+    let both = format!("{} {}", mail.subject.as_deref().unwrap_or(""), parsed.body_text.as_deref().unwrap_or(""));
+    if let Some(number) = after_label(&both, &["auction no", "auction id", "event id", "auction event", "auction:"]) {
+        caption += &format!("\n*Auction:* {number}");
+    }
+    if let Some(nit) = after_label(&both, &["nit no", "nit number", "nit :"]) {
+        caption += &format!("\n*NIT:* {nit}");
+    }
+    if parsed.body_text.as_deref().unwrap_or("").trim().chars().count() < SHORT_BODY {
+        caption += "\nDetails are in the attached file.";
+    }
+    let files: Vec<_> = parsed.attachments.iter().filter(|file| crate::gmail::analyse::carried(file)).collect();
+    let is_pdf = |file: &&crate::fetch::Attachment| {
+        file.content_type.as_deref() == Some("application/pdf") || file.filename.as_deref().is_some_and(|name| name.to_ascii_lowercase().ends_with(".pdf"))
+    };
+    let (sent, linked): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| is_pdf(file) && fits(file.data.len()));
+    if !linked.is_empty() {
+        caption += "\n*Files:*";
+        for file in linked {
+            let name = file.filename.as_deref().unwrap_or("file");
+            let link = mail.links.iter().find(|(saved, _)| saved == name).and_then(|(_, link)| link.as_deref()).unwrap_or("(not on Drive)");
+            caption += &format!("\n{name}: {link}");
+        }
+    }
+    let print = crate::gmail::print::pdf(mailbox, &parsed);
+    let print_name = crate::gmail::sheet::print_name(mail.subject.as_deref().unwrap_or("mail"));
+    let mut messages = vec![envelope(to, mail.id, 0, caption, Some((&print_name, "application/pdf", &print)))];
+    for (n, file) in sent.iter().enumerate() {
+        let name = file.filename.as_deref().unwrap_or("file.pdf");
+        messages.push(envelope(to, mail.id, n as u16 + 1, name.to_string(), Some((name, "application/pdf", &file.data))));
+    }
+    messages
 }
 
 /// The queue's web API, from its address "amqps://user:password@host/vhost": (https address of the host, vhost, login header).
@@ -85,8 +176,8 @@ mod tests {
 
     #[test]
     fn message_as_the_notification_service_reads_it() {
-        let to = WhatsappTo { sender: "puja".into(), to: "120363000000000000@g.us".into() };
-        let mail = ToTell { id: 291, sender: "buyer@customer.in".into(), subject: Some("REVERSE AUCTION for cable".into()), date: Some("18 Dec 2026, 09:56".into()) };
+        let to = WhatsappTo { sender: "puja".into(), to: "120363000000000000@g.us".into(), pdf: false };
+        let mail = ToTell { id: 291, sender: "buyer@customer.in".into(), subject: Some("REVERSE AUCTION for cable".into()), date: Some("18 Dec 2026, 09:56".into()), raw: Vec::new(), links: Vec::new() };
         let sent = message("reverse_auction", &to, &mail);
         assert_eq!(
             sent,
@@ -103,9 +194,65 @@ mod tests {
         // The service refuses any field it does not know, so there are exactly these seven.
         assert_eq!(sent.as_object().unwrap().len(), 7);
         // Another mail has another id; a mail without subject or date still gives a text.
-        let bare = message("tender_clarification", &to, &ToTell { id: 292, sender: "a@b.in".into(), subject: None, date: None });
+        let bare = message("tender_clarification", &to, &ToTell { id: 292, sender: "a@b.in".into(), subject: None, date: None, raw: Vec::new(), links: Vec::new() });
         assert_eq!(bare["id"], "6c617372-0000-4000-8000-000000000124");
         assert_eq!(bare["text"], "*Tender Clarification mail*\n*Subject:* (no subject)\n*From:* a@b.in\n*Date:* (no date)");
+    }
+
+    #[test]
+    fn auction_numbers_as_the_mails_write_them() {
+        let of = |text: &str| after_label(text, &["auction no", "auction id", "event id", "auction event", "auction:"]);
+        // BSES (mail 282), Salasar (1165, 1200), Kalpataru (310), from the saved mails.
+        assert_eq!(of("The following auction has been changed:\nAuction No:- 4000003233\nAuction Name :- TRG").as_deref(), Some("4000003233"));
+        assert_eq!(of("*   Auction ID: R-26-5412\n*   Location: Jaipur").as_deref(), Some("R-26-5412"));
+        assert_eq!(of("today's auction event R-26-5412 - DYNAMIC CABLES LIMITED").as_deref(), Some("R-26-5412"));
+        assert_eq!(of("invited to participate for the auction event for KALPATARU; training e-auction event Id: LT_IT-b82aba-18-12-2026-10; all").as_deref(), Some("LT_IT-b82aba-18-12-2026-10"));
+        assert_eq!(of("Auction:4000003236-AUC_SUPP_1.1KV_2Cx25 Sqmm_Cbl").as_deref(), Some("4000003236-AUC_SUPP_1.1KV_2Cx25"));
+        assert_eq!(of("Laser Power : Auction Start Notification 12"), None);
+        let nit = |text: &str| after_label(text, &["nit no", "nit number", "nit :"]);
+        assert_eq!(nit("SQMM CABLES--- NIT\n No.CMC/BR/26-27/FK/PR/FH/1383---MONDAY-----18.12.2026").as_deref(), Some("CMC/BR/26-27/FK/PR/FH/1383"));
+        assert_eq!(nit("REVERSE AUCTION FOR NIT No.CMC/BR/26-27/FK/PR/FH/1383_ RATE CONTRACT").as_deref(), Some("CMC/BR/26-27/FK/PR/FH/1383"));
+    }
+
+    #[test]
+    fn a_reverse_auction_goes_as_pdf_files() {
+        let to = WhatsappTo { sender: "puja".into(), to: "918768957635".into(), pdf: true };
+        // Like mail 1075 (WBSEDCL): no text of its own, a PDF, and an Excel sheet.
+        let raw = b"From: WBSEDCL <procurementdept@wbsedcl.in>\r\nTo: puja@us.com\r\nSubject: Order through e-Tender followed by Reverse Auction\r\n\
+            MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+            --m\r\nContent-Type: text/plain\r\n\r\nPlease find the attachment.\r\n\
+            --m\r\nContent-Type: application/pdf; name=\"43 (8).pdf\"\r\nContent-Disposition: attachment; filename=\"43 (8).pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n\
+            --m\r\nContent-Type: application/vnd.ms-excel; name=\"BOQ.xls\"\r\nContent-Disposition: attachment; filename=\"BOQ.xls\"\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA\r\n\
+            --m--\r\n";
+        let mail = ToTell {
+            id: 1075, sender: "procurementdept@wbsedcl.in".into(), subject: Some("Order through e-Tender followed by Reverse Auction".into()), date: Some("21 Dec 2026, 12:10".into()),
+            raw: raw.to_vec(), links: vec![("43 (8).pdf".into(), Some("https://drive.google.com/a".into())), ("BOQ.xls".into(), Some("https://drive.google.com/b".into()))],
+        };
+        let sent = documents("reverse_auction", &to, "puja@us.com", &mail);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["id"], "6c617372-0000-4000-8000-000000000433");
+        assert_eq!(sent[0]["type"], "whatsapp_document");
+        assert_eq!(sent[0]["document"]["file_name"], "Gmail - Order through e-Tender followed by Reverse Auction.pdf");
+        assert_eq!(sent[0]["document"]["mimetype"], "application/pdf");
+        let print = base64::engine::general_purpose::STANDARD.decode(sent[0]["document"]["base64"].as_str().unwrap()).unwrap();
+        assert!(print.starts_with(b"%PDF"));
+        assert_eq!(
+            sent[0]["text"],
+            "*Reverse Auction mail*\n*Subject:* Order through e-Tender followed by Reverse Auction\n*From:* procurementdept@wbsedcl.in\n*Date:* 21 Dec 2026, 12:10\n\
+             Details are in the attached file.\n*Files:*\nBOQ.xls: https://drive.google.com/b"
+        );
+        assert_eq!(sent[1]["id"], "6c617372-0001-4000-8000-000000000433");
+        assert_eq!(sent[1]["text"], "43 (8).pdf");
+        assert_eq!(sent[1]["document"], json!({"file_name": "43 (8).pdf", "mimetype": "application/pdf", "base64": "JVBERi0xLjQK"}));
+        // Exactly the fields the notification service knows.
+        assert_eq!(sent[1].as_object().unwrap().len(), 8);
+        // Size: the queue takes about 15 MB of PDF in one message; a bigger one goes as its link.
+        assert!(fits(15_000_000) && !fits(16_000_000) && !fits(MAX_PDF_BYTES + 1));
+        // Gmail's print name of a long subject (mail 309): cut to 150 characters, still a .pdf.
+        let long = format!("Gmail - {}.pdf", "KALPATARU PROJECTS INTERNATIONAL LIMITED - TRAINING AUCTION ".repeat(5));
+        assert_eq!(short_name(&long).chars().count(), 150);
+        assert!(short_name(&long).ends_with("LIMITED.pdf") || short_name(&long).ends_with(".pdf"));
+        assert_eq!(short_name("43 (8).pdf"), "43 (8).pdf");
     }
 
     #[test]

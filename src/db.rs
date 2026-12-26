@@ -180,17 +180,29 @@ pub struct ToTell {
     pub subject: Option<String>,
     /// "DD Mon YYYY, HH:MM" on the office clock.
     pub date: Option<String>,
+    /// The mail as received, for its PDF print and its files (`pdf = true` of the category).
+    pub raw: Vec<u8>,
+    /// Name and Drive link of each saved file, for a file that cannot go on WhatsApp itself.
+    pub links: Vec<(String, Option<String>)>,
 }
 
 /// The saved mails of this mailbox and category that were not told on WhatsApp yet, oldest first.
 pub fn to_tell(db: &mut Client, mailbox: &str, category: &str) -> Result<Vec<ToTell>> {
     let rows = db.query(
-        "SELECT id, sender, subject, to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY, HH24:MI') FROM emails
+        "SELECT id, sender, subject, to_char(sent_at AT TIME ZONE 'Asia/Kolkata', 'DD Mon YYYY, HH24:MI'), raw,
+                (SELECT json_agg(json_build_array(coalesce(filename, ''), drive_link) ORDER BY a.id)::text FROM attachments a WHERE a.email_id = e.id)
+         FROM emails e
          WHERE mailbox = $1 AND category = $2 AND status = 'saved' AND notified_at IS NULL
-         ORDER BY sent_at NULLS LAST, id LIMIT 20",
+         ORDER BY sent_at NULLS LAST, id LIMIT 5",
         &[&mailbox, &category],
     )?;
-    Ok(rows.iter().map(|r| ToTell { id: r.get(0), sender: r.get(1), subject: r.get(2), date: r.get(3) }).collect())
+    Ok(rows
+        .iter()
+        .map(|r| {
+            let links = r.get::<_, Option<String>>(5).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+            ToTell { id: r.get(0), sender: r.get(1), subject: r.get(2), date: r.get(3), raw: r.get(4), links }
+        })
+        .collect())
 }
 
 /// Marks the mail as told: its WhatsApp message is on the queue.

@@ -39,6 +39,9 @@ pub struct WhatsappTo {
     pub sender: String,
     /// A group id like 1203...@g.us, or a phone number with country code, digits only.
     pub to: String,
+    /// true: the mail goes as its PDF print, with the details as caption, and each attached PDF after it.
+    #[serde(default)]
+    pub pdf: bool,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +77,9 @@ pub struct Category {
     /// auction notices are about transport).
     #[serde(default)]
     pub not_from: Vec<String>,
+    /// A subject that also holds one of these words never gets the category ("payment": "RA-05" is then a bill).
+    #[serde(default)]
+    pub not_words: Vec<String>,
     /// With this part every newly saved mail of the category is told on WhatsApp, once.
     pub whatsapp: Option<WhatsappTo>,
 }

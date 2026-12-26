@@ -345,6 +345,7 @@ A mailbox needs at least one of the two lists. Without a `sent_to` list, or with
 **The Inbox categories.** Every cycle the engine reads the headers of the mails that arrived since its last look, and saves the mails whose **subject** fits a category. The body is not looked at: words like "clarification" stand in too many signatures and newsletters.
 
 - A word fits as a whole word, and capitals do not matter: `RA` fits "RA Notification" and "Fwd: RA-2", not "Rate". `Auction` does not fit "Auctions"; add that word if it is wanted.
+- `not_words` (optional) leaves subjects out that also hold one of these words: `payment` and `bill` keep "Process payment of … RA-05" (a running-account bill) out of `reverse_auction`.
 - `not_from` (optional) leaves senders out: a mail whose sender address holds one of these texts never gets the category. `superprocure` keeps SuperProcure's "Auction Start Notification" mails (transport) out of `reverse_auction`. Such a mail is not saved.
 - A subject that fits two categories gets the first one of the list.
 - A mail of this mailbox is saved only with a category. The category is never empty and never `other`: a mail that fits no rule is not saved.
@@ -362,6 +363,7 @@ A mailbox needs at least one of the two lists. Without a `sent_to` list, or with
   *Date:* 18 Dec 2026, 09:56
   ```
 
+- With `pdf = true` (the `whatsapp` part of `reverse_auction`) the mail goes as WhatsApp documents instead: its PDF print with the text above as caption, plus the auction no. and NIT when the mail names them, then each attached PDF. This needs the notification service's `whatsapp_document` type. The queue's web API takes at most 20 MiB a request, so a PDF over about 15 MB, or a file that is not a PDF, goes as its Drive link in the caption. Raise `management.http.max_body_size` on the queue and `QUEUE_BODY_BYTES` in `src/laserpower/whatsapp.rs` together for bigger files (the cap is 20 MB).
 - A mail is told once: when the queue has taken the message, the mail is marked (`emails.notified_at`). If the queue cannot be reached, the mail stays unmarked and the message goes in a later cycle. To tell a mail again: `UPDATE emails SET notified_at = NULL WHERE id = …` (the notification service may drop it as a repeat for some time, since the message of one mail always has the same `id`).
 - Whether the message reached WhatsApp is the notification service's matter; its log names every message by `id`.
 
@@ -546,13 +548,18 @@ flowchart TD
     R1["Step 1: every 2 minutes, look at new mails in Puja's Inbox"] --> R2{"Step 2: does the subject say RA,<br/>Reverse Auction or Auction?<br/>Not from SuperProcure"}
     R2 -->|"no"| R0["Leave it"]
     R2 -->|"yes"| R3["Step 3: save it as reverse_auction,<br/>with its files on Drive"]
-    R3 --> R4["Step 4: WhatsApp message: paused for now"]
-    R3 -.-> R5["Next, planned: find the NIT number<br/>in the mail, else in its files"]
+    R3 --> R4["Step 4: make the mail's PDF print;<br/>read the auction no. and NIT from the mail"]
+    R4 --> R5["Step 5: WhatsApp to the group: the print as a PDF file,<br/>the details as its caption"]
+    R5 --> R6["Step 6: each attached PDF as its own file;<br/>Excel and too-big files as Drive links"]
+    R3 -.-> R7["Next, planned: read the NIT from a scanned PDF"]
 ```
 
-1. New mails in Puja's Inbox are checked by subject: RA, Reverse Auction or Auction (SuperProcure transport notices are left out).
+1. New mails in Puja's Inbox are checked by subject: RA, Reverse Auction or Auction. SuperProcure transport notices, and bill payments ("payment … RA-05"), are left out.
 2. A match is saved as reverse_auction, with its files.
-3. Its WhatsApp message is paused. Finding the NIT number is the next planned step.
+3. The mail's PDF print is made, the same Gmail-style print as for enquiries. The auction or event number and the NIT number are read from the subject and text when they are written there.
+4. The print goes to the WhatsApp group as a PDF file. Its caption has the subject, sender, date, auction no. and NIT. A mail with almost no text says "Details are in the attached file".
+5. Each attached PDF follows as its own file. An Excel sheet, or a PDF too big for the queue (over about 15 MB), is named in the caption with its Drive link.
+6. The group line is commented in config.toml (paused) until it is switched on. Reading the NIT from a scanned PDF is the next planned step.
 
 ### 5. Puja's sent mails to the POST API
 
