@@ -104,9 +104,6 @@ async function submit({ form_url, fields = {}, files = [], dry = false }) {
       await button.waitFor({ timeout: 60000 });
     }
     if (files.length) {
-      // Accents dropped from the names (Guélendeng -> Guelendeng): a print named with an "é" never showed as taken.
-      // shortcut: the cause was not seen (no screenshot); if an accent-free name is refused too, read /tmp/failed.png
-      for (const f of files) f.name = f.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '');
       await page.locator('input[type=file]').setInputFiles(files.map(f => ({ name: f.name, mimeType: f.type, buffer: Buffer.from(f.data, 'base64') })));
       // Each file shows under the box once taken; a file the form refuses (size, type) shows an error instead.
       for (const f of files) {

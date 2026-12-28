@@ -312,6 +312,9 @@ fn by_form(s: &Sheets, form: &Form, enquiry: &Value, reference: &str, files: &[F
 /// A file for the row: name, content type, bytes.
 type File = (String, String, Vec<u8>);
 
+/// The entry form takes fewer than 10 files ("Please select less than 10 files"); the rest go on the row by the API.
+const FORM_FILES: usize = 9;
+
 /// The files people attach with the form: the mail's PDF print first, then the mail's own files.
 fn files_of(mail: &ToWrite, db: &mut postgres::Client) -> std::result::Result<Vec<File>, Fail> {
     let parsed = crate::fetch::parse(&mail.raw).ok_or_else(|| Fail::Refused("the saved mail cannot be read".into()))?;
@@ -354,7 +357,10 @@ fn one(s: &Sheets, mail: &ToWrite, db: &mut postgres::Client) -> std::result::Re
             return Err(Fail::Refused(format!("Reference No {reference} is already in the register ({docket})")));
         }
         let id = match &s.cfg.form {
-            Some(form) => by_form(s, form, &row["enquiry"], &reference, &files_of(mail, db)?, mail.id, db)?,
+            Some(form) => {
+                let files = files_of(mail, db)?;
+                by_form(s, form, &row["enquiry"], &reference, &files[..files.len().min(FORM_FILES)], mail.id, db)?
+            }
             None => {
                 let docket_column = column(&s.register, "Docket No")?;
                 let tail = tail(agent, token, register_sheet, &docket_column.to_string())?;
@@ -389,18 +395,19 @@ fn one(s: &Sheets, mail: &ToWrite, db: &mut postgres::Client) -> std::result::Re
         println!("[mail {}] Smartsheet: {docket}, {count} item row(s) added", mail.id);
     }
 
-    // The files went in with the form.
-    if s.cfg.form.is_some() {
+    // The files: the print first, then the mail's own files, as people attach them with the form. With the form the
+    // first FORM_FILES went in with it, so only the rest are attached here.
+    let files: Vec<File> = files_of(mail, db)?.into_iter().skip(if s.cfg.form.is_some() { FORM_FILES } else { 0 }).collect();
+    if files.is_empty() {
         db::write_progress(db, mail.id, "written", Some(&docket), None, None)?;
         return Ok((docket, None));
     }
-    // The files: the print first, then the mail's own files, as people attach them with the form.
     // After a cut-off cycle, the files already on the row are not attached again.
     let path = format!("sheets/{register_sheet}/rows/{row_id}/attachments");
     let there = sheet::get(agent, token, &path).map_err(Fail::Wait)?;
     let there: Vec<&str> = there["data"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect();
     let mut not_attached = Vec::new();
-    for (name, content_type, data) in files_of(mail, db)? {
+    for (name, content_type, data) in files {
         let name = header_name(&name);
         if there.contains(&name.as_str()) {
             continue;
