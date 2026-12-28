@@ -15,5 +15,7 @@ USER node
 EXPOSE 3000
 # A virtual screen for the browser: Smartsheet leaves its form blank for a headless one. Its start-up chatter goes
 # nowhere. (xvfb-run hangs as the container's first process, so Xvfb is started directly.)
+# The lock of the last run is removed first: `docker compose restart` keeps /tmp, and Xvfb will not start over its own
+# stale lock, so every browser launch then fails with "Target page, context or browser has been closed".
 ENV DISPLAY=:99
-CMD ["sh", "-c", "Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 & exec node fill.js"]
+CMD ["sh", "-c", "rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/dev/null 2>&1 & exec node fill.js"]
