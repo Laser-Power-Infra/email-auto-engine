@@ -547,7 +547,10 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
         if kind.is_none() {
             let email = answer["entry"]["customer_email"].as_str().filter(|email| email.contains('@')).map(str::to_ascii_lowercase);
             if let Some(email) = email {
-                if let Some(party) = register.party_by_email.get(&email) {
+                // Our own address says nothing about the party: aniruddha@ is in the register under many, and gave mail
+                // 1271 a wrong one. The row still goes, and its party is asked on the mail.
+                let ours = own.iter().any(|o| email.ends_with(&format!("@{}", o.to_ascii_lowercase())));
+                if let Some(party) = register.party_by_email.get(&email).filter(|_| !ours) {
                     answer["entry"]["party_name"] = party.as_str().into();
                     open.retain(|field| *field != "party");
                 }

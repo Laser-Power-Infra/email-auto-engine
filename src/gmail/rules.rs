@@ -374,19 +374,36 @@ pub fn asks_for_entry(text: &str) -> bool {
 /// such as a portal tender's NIT PDF: the file is the enquiry. The party is picked by the LLM from the names of the list
 /// that the start of the file and the subject share words with; the colleague stands in as the enquiry's address, as
 /// for GeM dockets. `files` is the text of the mail's PDF and Excel files. None when the mail is not such a request.
+/// "Enquiry to Quote - M/S TARUN ENTERPRISE": the party a colleague names in the subject of a request for an entry.
+/// Only a subject that starts with it: "Re: Enquiry to Quote ..." is a reply, not a request.
+fn quote_party(subject: &str) -> Option<&str> {
+    let subject = subject.trim();
+    let rest = subject.get(..16).filter(|head| head.eq_ignore_ascii_case("enquiry to quote")).map(|_| &subject[16..])?;
+    let name = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | ':'));
+    let name = name.get(..4).filter(|head| head.eq_ignore_ascii_case("m/s ")).map_or(name, |_| &name[4..]).trim();
+    (!name.is_empty()).then_some(name)
+}
+
 pub fn entry_request(mail: &Pending, files: &str, parties: &[String]) -> Option<(String, Value)> {
     let body = mail.body_text.as_deref().unwrap_or("");
-    if !asks_for_entry(body) || files.trim().is_empty() {
+    let quoted = quote_party(mail.subject.as_deref().unwrap_or(""));
+    // Without a file to read, only an "Enquiry to Quote - <party>" subject makes it a request (the items are in the
+    // body, or in a scanned file or picture): Aniruddha's mails 1266 and 1271 of 28 Dec 2026.
+    if !asks_for_entry(body) || (files.trim().is_empty() && quoted.is_none()) {
         return None;
     }
     let subject = bare(mail.subject.as_deref().unwrap_or(""));
     let head: String = files.chars().take(3000).collect();
-    let candidates = shortlist(parties, &format!("{subject} {head}"));
+    let key = |name: &str| name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+    // The name as the dropdown writes it; one that differs ("TARUN ENTERPRISE - 16.03.2026") goes to the short list.
+    let party = quoted.and_then(|name| parties.iter().find(|party| key(party) == key(name)));
+    let candidates = if party.is_some() { Vec::new() } else { shortlist(parties, &format!("{subject} {head}")) };
     let closest: Vec<&str> = candidates.iter().take(3).map(String::as_str).collect();
+    let written = quoted.map_or("see the attached file".to_string(), String::from);
     let answer = json!({
         "entry": {
-            "party_name": null,
-            "party_as_written": format!("see the attached file{}", if closest.is_empty() { String::new() } else { format!("; closest: {}", closest.join(", ")) }),
+            "party_name": party,
+            "party_as_written": format!("{written}{}", if closest.is_empty() { String::new() } else { format!("; closest: {}", closest.join(", ")) }),
             "customer_email": mail.sender,
             "original_subject": subject,
             "enquiry_datetime": null,
@@ -617,6 +634,21 @@ mod tests {
         // No file to read, or no request for an entry: not such a mail.
         assert!(entry_request(&asked, " ", &parties).is_none());
         assert!(entry_request(&mail("aniruddha@us.com", "Required approval for New Customer Entry", "kindly allow us to open a new customer in ERP"), nit, &parties).is_none());
+
+        // Mails 1266 and 1271 of 28 Dec 2026: the party in the subject, the items in the body or a scanned file.
+        let parties = ["Vaishno Associates Vidyut Projects LLP", "BHUNIA ENTERPRISE", "TARUN ENTERPRISE", "Devanshi Electrical & Construction"].map(String::from);
+        let body = "Dear Sandip, Kindly add this enquiry to the smartsheet of *VAISHNO ASSOCIATES VIDYUT PROJECTS LLP*";
+        let (_, answer) = entry_request(&mail("aniruddha@us.com", "Enquiry to Quote- VAISHNO ASSOCIATES VIDYUT PROJECTS LLP", body), "", &parties).unwrap();
+        assert_eq!(answer["entry"]["party_name"], "Vaishno Associates Vidyut Projects LLP");
+        let (_, answer) = entry_request(&mail("aniruddha@us.com", "Enquiry to Quote - M/S Bhunia Enterprise", "Please add this enquiry to the smartsheet"), "", &parties).unwrap();
+        assert_eq!(answer["entry"]["party_name"], "BHUNIA ENTERPRISE");
+        // A name the dropdown writes otherwise goes to the LLM's short list; a new one is asked about under its own name.
+        let (_, answer) = entry_request(&mail("aniruddha@us.com", "Enquiry to Quote - TARUN ENTERPRISE - 16.03.2026", body), "", &parties).unwrap();
+        assert_eq!((&answer["entry"]["party_name"], &answer["party_candidates"][0]), (&Value::Null, &json!("TARUN ENTERPRISE")));
+        let (_, answer) = entry_request(&mail("aniruddha@us.com", "Enquiry to Quote-NEW PARTY", body), "", &parties).unwrap();
+        assert_eq!(answer["entry"]["party_as_written"], "NEW PARTY");
+        // A reply to such a mail is no request.
+        assert!(entry_request(&mail("enquiry@us.com", "Re: Enquiry to Quote-BHUNIA ENTERPRISE", "Already entered in smartsheet."), "", &parties).is_none());
         assert!(asks_for_entry("Kindly add the enquiry to the Smartsheet for BENGAL POWER"));
         assert!(!asks_for_entry("Please confirm drawing no. / revision"));
     }

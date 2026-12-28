@@ -203,7 +203,7 @@ form = { url = "https://app.smartsheet.com/b/form/019763de06017a5e8d1903c7ea3485
 ```
 
 - The **form filler** (`form/fill.js`, its own container `email-form-filler`, no port) is a Chromium logged in as `ACCOUNT_EMAIL` with `ACCOUNT_PASSWORD` from `.env.production`: work email, "More sign-in options", "Sign in with email and password". It logs in again by itself when the session ends.
-- Step 1 then becomes: the form gets the 7 fields, and its **File Upload** gets the mail's print `Gmail - <subject>.pdf` and the mail's own files. Smartsheet puts the row in and numbers it; the engine finds it by its Reference No at the end of the register to get the Docket No. Step 2 (items) uses the API as before; step 3 is not needed, the files came with the form.
+- Step 1 then becomes: the form gets the 7 fields, and its **File Upload** gets the mail's print `Gmail - <subject>.pdf` and the mail's own files. Smartsheet puts the row in and numbers it; the engine finds it by its Reference No at the end of the register to get the Docket No. Step 2 (items) uses the API as before; step 3 is only for files past the ninth: the form takes fewer than 10 files, so the rest are attached to the row by the API.
 - Once Submit is clicked the mail is noted `submitted` and is never sent to the form again. If the row does not turn up within a minute it is noted `refused` ("check it by hand"), so a doubt never makes a second row.
 - A party the form's list does not have, an empty field, or a file the form will not take: `refused`, left for a person. A failed login or a changed page: nothing was submitted, the mail waits for the next cycle and the form filler's log says why.
 - Nobody sees the browser, so its log shows every step: the form opened, the login, each file attached, each field with what was typed, Submit, and what Smartsheet showed after it (or where it stopped). Read it with `docker compose logs -f email-form-filler`. The page after the last submit and after the last failure are kept as pictures: `docker cp email-form-filler:/tmp/last.png .` (or `/tmp/failed.png`).
@@ -528,18 +528,19 @@ flowchart TD
 6. That mail is read, never entered as an enquiry. The party list is read fresh, and the party found in the reply is set.
 7. The enquiry goes on to the Reference No check and the entry form (flow 1, steps 9 and 10).
 
-### 3. A colleague asks "entry in smartsheet" with a PDF
+### 3. A colleague asks "entry in smartsheet" with a PDF, or as "Enquiry to Quote - <party>"
 
 ```mermaid
 flowchart TD
-    E1["Step 1: a colleague's own mail, no customer mail inside,<br/>says 'entry in smartsheet' and has a PDF, for example a railway NIT"] --> E2["Step 2: read the PDF: the AI finds the party in our list,<br/>the contact and the items"]
+    E1["Step 1: a colleague's own mail, no customer mail inside,<br/>says 'entry in smartsheet' and has a PDF, for example a railway NIT,<br/>or its subject is 'Enquiry to Quote - PARTY'"] --> E2["Step 2: read the PDF: the AI finds the party in our list,<br/>the contact and the items"]
     E2 --> E3["Step 3: the colleague's email stands in as the enquiry's email,<br/>the mail's subject is the subject"]
     E3 --> E4["Step 4: on as in flow 1, step 7: same enquiry check,<br/>party check, entry form, item list"]
 ```
 
 1. A colleague writes "entry in smartsheet" and attaches the tender or enquiry PDF.
 2. The PDF is read: the party (picked from our list), the contact and the items.
-3. The colleague's email is used as the enquiry's email, as for GeM dockets.
+   - "Enquiry to Quote - <party>" (Aniruddha's mails): no PDF is needed, the items may be in the body. The party is the one named in the subject when our list writes it the same way; otherwise the AI picks it from the names that look like it, and a party not in our list is asked about (party check). A "Re: Enquiry to Quote" reply is no request.
+3. The colleague's email is used as the enquiry's email, as for GeM dockets. Our own address is never used to look up the party.
 4. From there it goes like any enquiry: duplicate check, party check, form, items.
 
 ### 4. Reverse auction mails (Puja's Inbox)
