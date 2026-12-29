@@ -215,6 +215,12 @@ pub fn told(db: &mut Client, email_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Marks the mail as never to be told: the LLM check said it is not about its category. The reason goes in `error`.
+pub fn not_told(db: &mut Client, email_id: i64, why: &str) -> Result<()> {
+    db.execute("UPDATE emails SET status = 'not_told', error = $2 WHERE id = $1", &[&email_id, &why])?;
+    Ok(())
+}
+
 /// One Sent folder, as the Laser Power step keeps its notes (table `relayed`).
 pub struct SentFolder<'a> {
     pub mailbox: &'a str,

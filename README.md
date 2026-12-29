@@ -353,6 +353,7 @@ A mailbox needs at least one of the two lists. Without a `sent_to` list, or with
 
 **A WhatsApp message for a new mail.** A category with a `whatsapp` part tells every newly saved mail once on WhatsApp. The engine does not send it itself: it puts one message on the messaging queue of the notification service (exchange `notifications`, the address in the `.env` line that `[whatsapp] queue_url_env` names), and that service sends it. A category without the part sends nothing.
 
+- **The LLM checks each mail first.** The subject words also catch newsletters and news ("SECI announces results of 1.2 GW FDRE auction"), so before a mail goes on the queue the LLM of `[analysis]` reads its sender, subject and text and says whether it is really about the category (an auction notice from a buyer or portal; a clarification on a tender between the buyer and us). Only a yes is sent. A no sets the mail's status to `not_told`, with the LLM's reason in `error`, and the log says `not told on WhatsApp, the LLM check says …`. If the LLM cannot be reached the mail waits for the next cycle. Such a category needs the `[analysis]` block.
 - `sender` is the number it is sent from, by the notification service's names: `puja` or `reminder_engine`. `to` is a group id (`1203...@g.us`) or a phone number with country code, digits only. The notification service's lookup page lists the group ids: `http://<server>:6025/whatsapp/groups?sender=puja`.
 - The text is a title made from the category's name, then the subject, the sender and the date:
 
@@ -550,7 +551,9 @@ flowchart TD
     R1["Step 1: every 2 minutes, look at new mails in Puja's Inbox"] --> R2{"Step 2: does the subject say RA,<br/>Reverse Auction or Auction?<br/>Not from SuperProcure"}
     R2 -->|"no"| R0["Leave it"]
     R2 -->|"yes"| R3["Step 3: save it as reverse_auction,<br/>with its files on Drive"]
-    R3 --> R4["Step 4: read the auction no. and NIT from the mail"]
+    R3 --> RC{"Step 3b: the LLM reads the mail:<br/>is it really an auction notice?"}
+    RC -->|"no, e.g. a newsletter"| R9["No WhatsApp (status not_told)"]
+    RC -->|"yes"| R4["Step 4: read the auction no. and NIT from the mail"]
     R4 --> R5{"Step 5: does the mail have<br/>an attached PDF?"}
     R5 -->|"yes"| R6["WhatsApp to the group: the attached PDF,<br/>the details as its caption"]
     R5 -->|"no"| R8["WhatsApp to the group: the mail's PDF print,<br/>the details as its caption"]
@@ -559,6 +562,7 @@ flowchart TD
 
 1. New mails in Puja's Inbox are checked by subject: RA, Reverse Auction or Auction. SuperProcure transport notices, and bill payments ("payment … RA-05"), are left out.
 2. A match is saved as reverse_auction, with its files.
+   Then the LLM reads it: only a real auction notice goes on WhatsApp, not a newsletter or news item that has the word "auction".
 3. The auction or event number and the NIT number are read from the subject and text when they are written there.
 4. A mail with an attached PDF: that PDF goes to the WhatsApp group with the caption (subject, sender, date, auction no., NIT). A second attached PDF follows with its name only. A mail with almost no text says "Details are in the attached file".
 5. A mail without an attached PDF: its PDF print (the same Gmail-style print as for enquiries) goes with the caption.
@@ -585,11 +589,13 @@ flowchart TD
     C1["Step 1: every 2 minutes, look at new mails in sales@'s Inbox"] --> C2{"Step 2: does the subject say Clarification<br/>or Required document?"}
     C2 -->|"no"| C0["Leave it"]
     C2 -->|"yes"| C3["Step 3: save it as tender_clarification"]
-    C3 --> C4["Step 4: one WhatsApp message to the group,<br/>with the sender, date and subject"]
+    C3 --> CC{"Step 3b: the LLM reads the mail:<br/>is it really a tender clarification?"}
+    CC -->|"no"| C9["No WhatsApp (status not_told)"]
+    CC -->|"yes"| C4["Step 4: one WhatsApp message to the group,<br/>with the sender, date and subject"]
 ```
 
 1. New mails in sales@'s Inbox are checked by subject: Clarification or Required document.
-2. A match is saved and one WhatsApp message goes to the group.
+2. A match is saved. The LLM reads it, and only a real tender clarification gets one WhatsApp message to the group (an invoice or GST "clarification" does not).
 
 ### 7. Every 2 minutes, in this order
 

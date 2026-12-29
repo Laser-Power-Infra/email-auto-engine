@@ -157,7 +157,7 @@ fn cycle(cfg: &config::Config) -> bool {
             // fetch prints what arrived in each folder, and why each mail was saved or not.
             config::Flow::Gmail => fetch::run(mb, &mut db),
             // Prints each mail it saves or gives to the API. Before the sales register step, which can take minutes.
-            config::Flow::Laserpower => laserpower::run(cfg.laserpower.as_ref(), cfg.whatsapp.as_ref(), mb, &mut db),
+            config::Flow::Laserpower => laserpower::run(cfg.laserpower.as_ref(), cfg.whatsapp.as_ref(), cfg.analysis.as_ref(), mb, &mut db),
         };
         if let Err(e) = result {
             eprintln!("{}: {}", mb.address, full(e.as_ref()));
