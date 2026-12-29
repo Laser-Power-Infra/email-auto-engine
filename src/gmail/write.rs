@@ -325,7 +325,8 @@ const FORM_FILES: usize = 9;
 
 /// The files people attach with the form: the mail's PDF print first, then the mail's own files.
 fn files_of(mail: &ToWrite, db: &mut postgres::Client) -> std::result::Result<Vec<File>, Fail> {
-    let parsed = crate::fetch::parse(&mail.raw).ok_or_else(|| Fail::Refused("the saved mail cannot be read".into()))?;
+    // The files come from Drive; a Drive failure waits for the next cycle (Fail::Wait).
+    let parsed = db::parsed(db, mail.id)?.ok_or_else(|| Fail::Refused("the saved mail cannot be read".into()))?;
     let mailbox: String = db.query_one("SELECT mailbox FROM emails WHERE id = $1", &[&mail.id]).map_err(|e| Fail::Wait(e.to_string()))?.get(0);
     let print = (sheet::print_name(parsed.subject.as_deref().unwrap_or("")), "application/pdf".to_string(), crate::gmail::print::pdf(&mailbox, &parsed));
     let own = parsed.attachments.iter().filter(|file| crate::gmail::analyse::carried(file)).map(|file| {

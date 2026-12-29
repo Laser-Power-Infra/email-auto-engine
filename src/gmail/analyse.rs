@@ -454,11 +454,19 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
             done += 1;
             continue;
         }
+        // The files come from Drive: when Drive fails the mail waits, and the try is not counted against it.
+        let files = match db::attachments(db, mail.id) {
+            Ok(files) => files,
+            Err(e) => {
+                db::tries(db, mail.id, -1)?;
+                return Err(format!("{done} mail(s) done, the rest wait for their files: {e}").into());
+            }
+        };
         // `kind` stays open for a mail without a forwarded message: only the LLM can say who the customer is.
         let (mut kind, mut answer) = match rules::read(&mail, sheet, &register, own) {
             Found::Enquiry { kind, answer } => (Some(kind), answer),
             Found::Row { kind, mut row } => {
-                row["files"] = form_files(&mail, db::attachments(db, mail.id)?.iter());
+                row["files"] = form_files(&mail, files.iter());
                 let category = category(sheet, &kind);
                 if category.is_some() {
                     crate::gmail::sheet::log_lines(mail.id, &row).iter().for_each(|line| println!("{line}"));
@@ -490,7 +498,7 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
         }
 
         // What the rules got, and which fields are still open.
-        let docs: Vec<Doc> = db::attachments(db, mail.id)?.into_iter().map(Doc::read).collect();
+        let docs: Vec<Doc> = files.into_iter().map(Doc::read).collect();
         // A colleague's own mail asking for an entry, with the enquiry as a file (a portal tender's NIT PDF).
         let mut files_first = false;
         if kind.is_none() {

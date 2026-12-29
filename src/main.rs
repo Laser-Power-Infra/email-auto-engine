@@ -184,7 +184,16 @@ fn cycle(cfg: &config::Config) -> bool {
         }
     }
     // After the analysis, so a row worked out in this cycle is written in this cycle.
-    write(cfg, &mut Some(db)) && ok
+    let mut db = Some(db);
+    let wrote = write(cfg, &mut db);
+    // After the write step, so a docket made in this cycle is answered in this cycle.
+    if let Some(db) = db.as_mut()
+        && let Err(e) = gmail::party::tell_dockets(cfg, db)
+    {
+        eprintln!("docket replies: {}", full(e.as_ref()));
+        ok = false;
+    }
+    wrote && ok
 }
 
 /// The write step (`[smartsheet] write = true`): puts the WRITE rows in line into Smartsheet. `db` is opened when not given.

@@ -137,8 +137,8 @@ pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[
     // shortcut: files uploaded before such a failure stay on Drive and are uploaded once more; fine while failures are rare
     let mut tx = db.transaction()?;
     let row = tx.query_opt(
-        "INSERT INTO emails (mailbox, folder, message_id, thread_id, in_reply_to, sender, subject, sent_at, body_text, body_html, raw, category, status)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp(($8::bigint)::double precision), $9, $10, $11,
+        "INSERT INTO emails (mailbox, folder, message_id, thread_id, in_reply_to, sender, subject, sent_at, body_text, body_html, raw, raw_hash, category, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp(($8::bigint)::double precision), $9, $10, $11, sha256($11),
                  $12, CASE WHEN $12::text IS NULL THEN 'pending' ELSE 'saved' END)
          ON CONFLICT (mailbox, raw_hash) DO NOTHING
          RETURNING id",
@@ -165,6 +165,12 @@ pub fn save(db: &mut Client, mailbox: &str, folder: &str, mail: &Parsed, raw: &[
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
             &[&email_id, &file.filename, &file.content_type, &file.is_inline, &kept.data, &(file.data.len() as i32), &kind, &kept.drive_file_id, &kept.drive_link],
         )?;
+    }
+    // Every file is on Drive (or in the table) now, so the stored mail keeps only its text; a failed upload above
+    // undid the whole save, and the mail is read again next cycle.
+    let light = crate::fetch::without_files(raw);
+    if light.len() < raw.len() {
+        tx.execute("UPDATE emails SET raw = $2 WHERE id = $1", &[&email_id, &light])?;
     }
     tx.commit()?;
     if logos > 0 {
@@ -326,10 +332,32 @@ pub fn give_up(db: &mut Client, mailboxes: &[String]) -> Result<Vec<(i64, Option
     Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
 }
 
-/// The mail's files, read from the saved mail itself: with `[drive]` the attachments table keeps only links.
-pub fn attachments(db: &mut Client, email_id: i64) -> Result<Vec<Attachment>> {
+/// The saved mail with its files. A file taken out of the stored mail (fetch::without_files) comes from the attachments
+/// table, or else from Drive; a Drive failure is an error, so the step waits and tries again next cycle.
+/// Mails saved before 29 Dec 2026 still hold their files.
+pub fn parsed(db: &mut Client, email_id: i64) -> Result<Option<Parsed>> {
     let raw: Vec<u8> = db.query_one("SELECT raw FROM emails WHERE id = $1", &[&email_id])?.get(0);
-    Ok(crate::fetch::parse(&raw).map(|mail| mail.attachments).unwrap_or_default())
+    let Some(mut mail) = crate::fetch::parse(&raw) else { return Ok(None) };
+    if mail.attachments.iter().all(|file| !file.data.is_empty()) {
+        return Ok(Some(mail));
+    }
+    let kept = db.query("SELECT filename, data, drive_file_id FROM attachments WHERE email_id = $1 AND kind = 'file' ORDER BY id", &[&email_id])?;
+    let name = |row: &postgres::Row| row.get::<_, Option<String>>(0);
+    for (n, file) in mail.attachments.iter_mut().enumerate().filter(|(_, file)| file.data.is_empty()) {
+        // Saved in the mail's own order; the name guards that.
+        let Some(row) = kept.get(n).filter(|row| name(row) == file.filename).or_else(|| kept.iter().find(|row| name(row) == file.filename)) else { continue };
+        file.data = match (row.get::<_, Option<Vec<u8>>>(1), row.get::<_, Option<String>>(2)) {
+            (Some(data), _) => data,
+            (None, Some(drive_file)) => crate::drive::download(&drive_file).map_err(|e| format!("mail {email_id}, file {:?} from Drive: {e}", file.filename))?,
+            (None, None) => continue,
+        };
+    }
+    Ok(Some(mail))
+}
+
+/// The mail's files (db::parsed).
+pub fn attachments(db: &mut Client, email_id: i64) -> Result<Vec<Attachment>> {
+    Ok(parsed(db, email_id)?.map(|mail| mail.attachments).unwrap_or_default())
 }
 
 /// An earlier mail of the same thread that already has a register row, if there is one: this mail is then likely a reminder.
@@ -402,7 +430,6 @@ pub struct ToWrite {
     pub state: String,
     /// `entry_proposed`, as text.
     pub row: String,
-    pub raw: Vec<u8>,
     pub docket_no: Option<String>,
     pub sheet_row_id: Option<i64>,
 }
@@ -410,11 +437,11 @@ pub struct ToWrite {
 /// The mails the write step still has work on, oldest first, so dockets are numbered in the order the mails came.
 pub fn to_write(db: &mut Client, limit: i64) -> Result<Vec<ToWrite>> {
     let rows = db.query(
-        "SELECT id, write_state, entry_proposed::text, raw, docket_no, sheet_row_id FROM emails
+        "SELECT id, write_state, entry_proposed::text, docket_no, sheet_row_id FROM emails
          WHERE write_state IN ('waiting', 'row', 'items') AND entry_proposed IS NOT NULL ORDER BY sent_at NULLS LAST, id LIMIT $1",
         &[&limit],
     )?;
-    Ok(rows.iter().map(|r| ToWrite { id: r.get(0), state: r.get(1), row: r.get(2), raw: r.get(3), docket_no: r.get(4), sheet_row_id: r.get(5) }).collect())
+    Ok(rows.iter().map(|r| ToWrite { id: r.get(0), state: r.get(1), row: r.get(2), docket_no: r.get(3), sheet_row_id: r.get(4) }).collect())
 }
 
 /// Notes how far the write step got with a mail. An empty value keeps what was noted before.
@@ -514,6 +541,32 @@ pub fn to_ask(db: &mut Client) -> Result<Vec<ToAsk>> {
 /// The question went out: the mail waits for the reply on its thread.
 pub fn asked(db: &mut Client, id: i64, message_id: &str) -> Result<()> {
     db.execute("UPDATE emails SET write_state = 'party_asked', party_asked_id = $2, party_asked_at = now() WHERE id = $1", &[&id, &message_id])?;
+    Ok(())
+}
+
+/// A tender team's "Create a docket for" mail whose register row is in: its sender gets a reply with the number.
+pub struct DocketToTell {
+    pub id: i64,
+    pub mailbox: String,
+    pub sender: String,
+    pub subject: Option<String>,
+    pub message_id: Option<String>,
+    pub docket: String,
+}
+
+/// The SQL test of a docket request whose sender is still to be told its Docket No (as `rules::docket_for` reads it).
+const TO_TELL: &str = "write_state IN ('written', 'done') AND docket_no IS NOT NULL AND docket_told_at IS NULL
+     AND lower(btrim(subject)) LIKE 'create a docket for%'";
+
+/// The docket requests to answer, oldest first.
+pub fn dockets_to_tell(db: &mut Client) -> Result<Vec<DocketToTell>> {
+    let rows = db.query(&format!("SELECT id, mailbox, sender, subject, message_id, docket_no FROM emails WHERE {TO_TELL} ORDER BY id LIMIT 20"), &[])?;
+    Ok(rows.iter().map(|r| DocketToTell { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), docket: r.get(5) }).collect())
+}
+
+/// The reply with the Docket No went out: never again for this mail.
+pub fn docket_told(db: &mut Client, id: i64) -> Result<()> {
+    db.execute("UPDATE emails SET docket_told_at = now() WHERE id = $1", &[&id])?;
     Ok(())
 }
 

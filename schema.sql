@@ -8,13 +8,16 @@ CREATE TABLE IF NOT EXISTS emails (
     sent_at    TIMESTAMPTZ,
     body_text  TEXT,
     body_html  TEXT,
-    raw        BYTEA NOT NULL,         -- the full original mail, attachments included
-    raw_hash   BYTEA GENERATED ALWAYS AS (sha256(raw)) STORED,
+    raw        BYTEA NOT NULL,         -- the original mail; from 29 Dec 2026 without the bodies of its files (on Drive)
+    raw_hash   BYTEA,                  -- sha256 of the mail as received, before its files were taken out
     status     TEXT NOT NULL DEFAULT 'pending',  -- the analysis step picks up 'pending' rows; 'saved' = a Laser Power mail, only kept
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     -- the same mail seen in Inbox and later in Trash is saved once
     UNIQUE (mailbox, raw_hash)
 );
+
+-- raw_hash was worked out from raw; raw now loses its files after saving, so the hash of the mail as received is kept.
+ALTER TABLE emails ALTER COLUMN raw_hash DROP EXPRESSION IF EXISTS;
 
 -- Added after the first version; written as ALTER so an existing table gets them too.
 ALTER TABLE emails
@@ -45,6 +48,16 @@ ALTER TABLE emails
     ADD COLUMN IF NOT EXISTS answer_to      BIGINT; -- a reply to that question (status 'answer'): the mail it answers
 
 CREATE INDEX IF NOT EXISTS emails_thread ON emails (mailbox, thread_id);
+
+-- When the sender of a "Create a docket for" mail got the reply with its Docket No (party.rs). Added once: the
+-- dockets made before the reply existed are marked told then, so they get no late mail.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = 'emails' AND column_name = 'docket_told_at') THEN
+        ALTER TABLE emails ADD COLUMN docket_told_at TIMESTAMPTZ;
+        UPDATE emails SET docket_told_at = now() WHERE docket_no IS NOT NULL;
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS attachments (
     id           BIGSERIAL PRIMARY KEY,

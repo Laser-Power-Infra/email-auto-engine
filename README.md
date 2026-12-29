@@ -85,7 +85,7 @@ SELECT entry_proposed->'enquiry', entry_proposed->'items', entry_proposed->'prob
 -- rows that need a person, by reason
 SELECT regexp_replace(p, ':.*', '') AS reason, count(*) FROM emails, jsonb_array_elements_text(entry_proposed->'problems') p GROUP BY 1 ORDER BY 2 DESC;
 
--- attachments of a mail, and where each one is (drive_link opens it; with [drive] the file is not in the database)
+-- attachments of a mail, and where each one is (drive_link opens it; with [drive] the file is not in the database, and from 29 Dec 2026 not in emails.raw either)
 SELECT filename, kind, size_bytes, drive_link FROM attachments WHERE email_id = 1;
 
 -- what the LLM calls used, per day (tokens as the API reports them)
@@ -430,7 +430,8 @@ With a `[drive]` block every file of a new mail goes to one folder of Puja's Goo
 - **Row:** `drive_file_id` and `drive_link` (the link opens the file in Drive). `data` stays empty and `size_bytes` keeps the size. `kind` is `file`, or `print` for a laserentry mail's PDF print ("Gmail - subject.pdf"): every laserentry mail gets one, so a mail without attachments still has a file to open.
 - **Logos** placed inside the body are not uploaded. Their row has no data and no link.
 - **When Drive fails:** an upload error (login, network, Drive down) leaves the mail unsaved and the folder's mark unmoved, so the next cycle tries again; nothing is lost. A file Drive refuses outright (`400`) is kept in `data` instead, and the log says so.
-- **Who reads the files:** the analysis and the Smartsheet write read them from the saved mail (`emails.raw`, which still holds the whole mail). The GTP feed fetches a Drive file and serves it as before, and it does not list the print.
+- **Files are on Drive only (from 29 Dec 2026):** once every file of a mail is on Drive, the saved mail (`emails.raw`) keeps only its headers, texts and the pictures inside the body; the files' contents are taken out (a 31 MB mail becomes about 50 KB). `raw_hash` is still the hash of the mail as received, so a mail is never saved twice. Mails saved before that date keep their files.
+- **Who reads the files:** the analysis, the WhatsApp step, the Smartsheet write and the party question fetch each file from Drive when they need it (`db::parsed`). If Drive cannot give a file, that step waits and tries again next cycle; the analysis does not count it as a failed try. The GTP feed fetches a Drive file and serves it as before, and it does not list the print.
 - **Login:** the OAuth client and refresh token of Puja's account in `.env` (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REFRESH_TOKEN`; scope `drive.file`, so the engine sees only what it made). The engine logs in once at the start and stops there if the login or the folder is wrong.
 - **Setup, once:** `cargo run -- --drive-setup` makes the folder and prints the `[drive]` block for `config.toml`.
 
@@ -551,6 +552,7 @@ flowchart TD
     T1["Step 1: a mail whose subject starts with<br/>'Create a docket for AUTHORITY | tender No. …'"] --> T2["Step 2: a Laser Tender row at once, no item list:<br/>party = the authority, the sender's email, the whole subject,<br/>contact = the 'Assigned To' name"]
     T2 --> T3{"Step 3: is the authority in our party list?"}
     T3 -->|"yes"| T4["Entered, with the mail's print and files"]
+    T4 --> T10["Step 4: a reply on the request, to its sender:<br/>'Docket created successfully. Please refer to<br/>the docket number ENQ-…'"]
     T3 -->|"no"| T5["The sender is asked for the party (flow 2)"]
     T6["A 'Re:' on it that says 'do not create'<br/>or 'not participating'"] --> T7{"Is the request already entered?"}
     T7 -->|"no"| T8["The request is refused: never entered"]
@@ -560,6 +562,7 @@ flowchart TD
 1. Ram Mohan Roy's mails: the authority in the subject is the party when our list writes it the same way (case, spaces, "LIMITED" and a short form in brackets aside). Otherwise the sender is asked for the party.
 2. The Reference No is made as for any enquiry (party + date and time of the mail). Nothing waits: the row goes in within minutes.
 3. Any "Re:" on such a request is never an enquiry. One that calls the docket off ("Please do not create any docket", "not participating") stops the request if it is not entered yet, or deletes its register row if it is. The log says `called off: ENQ-… deleted from the register`.
+4. Once the row has its Docket No, laserentry replies on the request (same thread, to the sender only, no Cc): "Docket created successfully. Please refer to the docket number ENQ-…". Once per mail (`emails.docket_told_at`); a failed send is tried again next cycle. Log: `[mail 1323] told lasertender.one@gmail.com that ENQ-22648-25-26 is created`. Dockets made before 30 Dec 2026 got no reply. A docket called off after the reply gets no second mail.
 
 ### 4. Reverse auction mails (Puja's Inbox)
 

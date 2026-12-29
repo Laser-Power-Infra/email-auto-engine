@@ -36,6 +36,38 @@ pub struct Parsed {
     pub attachments: Vec<Attachment>,
 }
 
+/// A file of the mail: a real attachment, or a picture placed inside the body (the library lists those as body parts).
+fn is_file(part: &mail_parser::MessagePart) -> bool {
+    part.is_attachment() || ((part.in_text_body() || part.in_html_body()) && !part.is_text())
+}
+
+/// The mail as received with the bodies of its files taken out, once they are on Drive (or in the attachments table):
+/// headers, texts and the pictures inside the body stay, so it reads and prints the same, and `parse` still lists every
+/// file, with no content. An attached mail is kept whole. db::parsed puts the files back.
+pub fn without_files(raw: &[u8]) -> Vec<u8> {
+    let Some(msg) = MessageParser::default().parse(raw) else { return raw.to_vec() };
+    let kind = |part: &mail_parser::MessagePart, wanted: &str| part.content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case(wanted));
+    let mut cuts: Vec<(usize, usize)> = msg
+        .parts()
+        .filter(|part| is_file(part) && !(part.is_inline() && kind(part, "image")) && !kind(part, "message"))
+        .map(|part| (part.offset_body() as usize, part.offset_end() as usize, part.raw_body()))
+        // A part inside an attached mail may count from that mail's own buffer: only what really sits in `raw` is cut.
+        .filter(|(start, end, body)| raw.get(*start..*end) == Some(*body))
+        .map(|(start, end, _)| (start, end))
+        .collect();
+    cuts.sort_unstable();
+    let mut light = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    for (start, end) in cuts {
+        if start >= at {
+            light.extend_from_slice(&raw[at..start]);
+            at = end;
+        }
+    }
+    light.extend_from_slice(&raw[at..]);
+    light
+}
+
 pub fn parse(raw: &[u8]) -> Option<Parsed> {
     let msg = MessageParser::default().parse(raw)?;
     // Postgres text cannot hold NUL characters.
@@ -68,7 +100,7 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
         // forwarded mail that is itself attached are included too.
         attachments: msg
             .parts()
-            .filter(|p| p.is_attachment() || ((p.in_text_body() || p.in_html_body()) && !p.is_text()))
+            .filter(is_file)
             .map(|part| Attachment {
                 filename: part.attachment_name().map(clean),
                 content_type: part.content_type().map(|c| {
@@ -327,6 +359,30 @@ pub fn search_since(mb: &Mailbox, unix: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stored_mail_keeps_its_text_and_body_pictures_but_not_its_files() {
+        let raw = b"From: buyer@customer.in\r\nTo: entry@us.com\r\nSubject: Enquiry\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"m\"\r\n\r\n\
+            --m\r\nContent-Type: multipart/related; boundary=\"r\"\r\n\r\n\
+            --r\r\nContent-Type: text/html\r\n\r\n<p>Please quote.</p><img src=\"cid:logo\">\r\n\
+            --r\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Disposition: inline\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n\
+            --r--\r\n\
+            --m\r\nContent-Type: application/pdf; name=\"Spec.pdf\"\r\nContent-Disposition: attachment; filename=\"Spec.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQKJVBERi0xLjQKJVBERi0xLjQK\r\n\
+            --m--\r\n";
+        let (full, light) = (parse(raw).unwrap(), without_files(raw));
+        let kept = parse(&light).unwrap();
+        assert!(light.len() < raw.len());
+        // The same files in the same order: the PDF without content, the logo whole; the text as it was.
+        assert_eq!(kept.attachments.iter().map(|f| f.filename.clone()).collect::<Vec<_>>(), full.attachments.iter().map(|f| f.filename.clone()).collect::<Vec<_>>());
+        let pdf = |mail: &Parsed| mail.attachments.iter().find(|f| f.filename.as_deref() == Some("Spec.pdf")).unwrap().data.len();
+        let logo = |mail: &Parsed| mail.attachments.iter().find(|f| f.is_inline).unwrap().data.clone();
+        assert_eq!((pdf(&full) > 0, pdf(&kept)), (true, 0));
+        assert_eq!(logo(&kept), logo(&full));
+        assert_eq!((kept.body_html, kept.subject, kept.sender), (full.body_html, full.subject, full.sender));
+        // A mail without files stays as it is.
+        let plain = b"From: a@b.in\r\nSubject: hi\r\n\r\nhello\r\n";
+        assert_eq!(without_files(plain), plain.to_vec());
+    }
 
     #[test]
     fn real_time_searches_only_recent_mails() {

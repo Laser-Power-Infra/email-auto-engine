@@ -95,8 +95,9 @@ fn after_label(text: &str, labels: &[&str]) -> Option<String> {
 /// The mail as WhatsApp documents: its attached PDFs, the first with the details as caption, the others with their
 /// name; a mail without one goes as its PDF print with the caption. Files that cannot go (not a PDF, or too big) are
 /// named in the caption with their Drive link.
-pub fn documents(category: &str, to: &WhatsappTo, mailbox: &str, mail: &ToTell) -> Vec<Value> {
-    let Some(parsed) = crate::fetch::parse(&mail.raw) else { return vec![message(category, to, mail)] };
+/// `parsed` is the saved mail with its files (db::parsed).
+pub fn documents(category: &str, to: &WhatsappTo, mailbox: &str, mail: &ToTell, parsed: Option<crate::fetch::Parsed>) -> Vec<Value> {
+    let Some(parsed) = parsed else { return vec![message(category, to, mail)] };
     let mut caption = text(category, mail);
     let both = format!("{} {}", mail.subject.as_deref().unwrap_or(""), parsed.body_text.as_deref().unwrap_or(""));
     if let Some(number) = after_label(&both, &["auction no", "auction id", "event id", "auction event", "auction:"]) {
@@ -238,7 +239,7 @@ mod tests {
             raw: raw.to_vec(), links: vec![("43 (8).pdf".into(), Some("https://drive.google.com/a".into())), ("BOQ.xls".into(), Some("https://drive.google.com/b".into()))],
         };
         // One message: the attached PDF, with the details as caption; no print.
-        let sent = documents("reverse_auction", &to, "puja@us.com", &mail);
+        let sent = documents("reverse_auction", &to, "puja@us.com", &mail, crate::fetch::parse(raw));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["id"], "6c617372-0001-4000-8000-000000000433");
         assert_eq!(sent[0]["type"], "whatsapp_document");
@@ -252,13 +253,13 @@ mod tests {
         assert_eq!(sent[0].as_object().unwrap().len(), 9);
         // Two attached PDFs: the caption on the first, the second with its name.
         let two = String::from_utf8(raw.to_vec()).unwrap().replace("BOQ.xls", "Spec.pdf").replace("application/vnd.ms-excel", "application/pdf");
-        let sent = documents("reverse_auction", &to, "puja@us.com", &ToTell { raw: two.into_bytes(), ..mail.clone() });
+        let sent = documents("reverse_auction", &to, "puja@us.com", &mail, crate::fetch::parse(two.as_bytes()));
         assert_eq!(sent.len(), 2);
         assert!(sent[0]["text"].as_str().unwrap().starts_with("*Reverse Auction mail*") && !sent[0]["text"].as_str().unwrap().contains("*Files:*"));
         assert_eq!((&sent[1]["text"], &sent[1]["file_name"]), (&json!("Spec.pdf"), &json!("Spec.pdf")));
         // No attached PDF (only the Excel sheet): the mail's print, with the caption and the sheet's link.
         let no_pdf = String::from_utf8(raw.to_vec()).unwrap().replace("43 (8).pdf", "notes.txt").replace("application/pdf", "text/plain");
-        let sent = documents("reverse_auction", &to, "puja@us.com", &ToTell { raw: no_pdf.into_bytes(), ..mail.clone() });
+        let sent = documents("reverse_auction", &to, "puja@us.com", &mail, crate::fetch::parse(no_pdf.as_bytes()));
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["id"], "6c617372-0000-4000-8000-000000000433");
         assert_eq!(sent[0]["file_name"], "Gmail - Order through e-Tender followed by Reverse Auction.pdf");

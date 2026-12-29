@@ -63,8 +63,9 @@ struct Forwarded {
 /// Most bytes of files sent again: base64 makes them a third bigger, and Gmail takes 25 MB in all.
 const FILES_BYTES: usize = 18_000_000;
 
-/// Reads the mail as received. `date` is when it was sent, as the office reads it.
-fn forwarded(raw: &[u8], date: &str) -> Forwarded {
+/// Reads the mail as received. `date` is when it was sent, as the office reads it. `saved` are its files as
+/// db::attachments gives them, for a file the stored mail no longer holds (it is on Drive).
+fn forwarded(raw: &[u8], date: &str, saved: &[crate::fetch::Attachment]) -> Forwarded {
     let Some(msg) = mail_parser::MessageParser::default().parse(raw) else { return Forwarded::default() };
     let people = |list: Option<mail_parser::AddressList>| {
         list.into_iter()
@@ -102,6 +103,14 @@ fn forwarded(raw: &[u8], date: &str) -> Forwarded {
             inline: false,
             data: part.decoded().into_owned(),
         })
+        .map(|mut file| {
+            // shortcut: found by its name; a file without a name stays empty and is left out below
+            if file.data.is_empty() {
+                file.data = saved.iter().find(|s| s.filename.as_deref() == Some(file.name.as_str())).map(|s| s.data.clone()).unwrap_or_default();
+            }
+            file
+        })
+        .filter(|file| !file.data.is_empty())
         .collect();
     let html = inner_body(&msg.body_html(0).unwrap_or_default()).to_string();
     // A picture the body shows (`cid:` in its HTML) goes next to the HTML; any other file is an attachment.
@@ -388,16 +397,14 @@ pub fn run(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
         // shortcut: the SMTP server is the IMAP host's name with smtp. in front (Gmail: smtp.gmail.com)
         let host = mb.host.replacen("imap.", "smtp.", 1);
         let row: Value = serde_json::from_str(&mail.row)?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        let message_id = format!("party.{}.{}@{}", mail.id, now.as_millis(), mb.address.split('@').nth(1).unwrap_or("localhost"));
-        let date = mail_parser::DateTime::from_timestamp(now.as_secs() as i64).to_rfc822();
+        let (message_id, date) = stamp("party", mail.id, &mb.address)?;
         // Flow 2 (a new party through a shared inbox): only to the person who gives it to an account holder, no Cc.
         let new_party = sheet.ask_new_party_to.as_deref().filter(|_| via_shared_inbox(mail.body_text.as_deref().unwrap_or(""), &sheet.new_party_via));
         let (to, cc) = match new_party {
             Some(person) => (person, None),
             None => (mail.sender.as_str(), Some(cc).filter(|cc| !cc.eq_ignore_ascii_case(&mail.sender))),
         };
-        let original = forwarded(&mail.raw, mail.date.as_deref().unwrap_or(""));
+        let original = forwarded(&mail.raw, mail.date.as_deref().unwrap_or(""), &db::attachments(db, mail.id)?);
         let body = question_text(&row, new_party.is_some(), &original, mail.body_text.as_deref().unwrap_or(""));
         let html = question_html(&row, new_party.is_some(), &original);
         let subject = mail.subject.as_deref().unwrap_or("");
@@ -412,9 +419,60 @@ pub fn run(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
     Ok(done)
 }
 
+/// A new Message-ID ("<kind>.<mail id>.<ms>@<domain of the mailbox>", without < >) and the Date header, for now.
+fn stamp(kind: &str, id: i64, address: &str) -> Result<(String, String)> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+    let message_id = format!("{kind}.{id}.{}@{}", now.as_millis(), address.split('@').nth(1).unwrap_or("localhost"));
+    Ok((message_id, mail_parser::DateTime::from_timestamp(now.as_secs() as i64).to_rfc822()))
+}
+
+/// The reply on a tender team's docket request once its row is in: text and HTML. Change the wording here.
+fn docket_text(docket: &str) -> (String, String) {
+    let text = format!("Docket created successfully. Please refer to the docket number {docket}.\r\n{SIGNATURE}");
+    let html = format!("<p>Docket created successfully. Please refer to the docket number <b>{}</b>.</p><p>Regards,<br>Enquiry Engine</p>", escaped(docket));
+    (text, html)
+}
+
+/// Each "Create a docket for" mail whose register row is in gets a reply on the same mail, to its sender only, with
+/// the Docket No. Once per mail; a failed send stops here and is tried again next cycle. Returns how many went out.
+// shortcut: a docket called off after this reply gets no second mail; add one if the tender team asks for it
+pub fn tell_dockets(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
+    let dockets = db::dockets_to_tell(db)?;
+    for mail in &dockets {
+        let mb = cfg.mailbox.iter().find(|mb| mb.address == mail.mailbox).ok_or_else(|| format!("{} is not in config.toml", mail.mailbox))?;
+        let password = analyse::secret(&mb.password_env)?;
+        let host = mb.host.replacen("imap.", "smtp.", 1);
+        let (message_id, date) = stamp("docket", mail.id, &mb.address)?;
+        let (text, html) = docket_text(&mail.docket);
+        let subject = mail.subject.as_deref().unwrap_or("");
+        let reply = message(&mb.address, &mail.sender, None, subject, mail.message_id.as_deref(), &message_id, &date, &text, &html, &[]);
+        send(&host, &mb.address, &password, &[&mail.sender], &reply).map_err(|e| format!("the docket reply on mail {}: {e}", mail.id))?;
+        db::docket_told(db, mail.id)?;
+        println!("[mail {}] told {} that {} is created, by a reply on the mail", mail.id, mail.sender, mail.docket);
+    }
+    Ok(dockets.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_docket_reply_answers_the_request_with_its_number() {
+        let (text, html) = docket_text("ENQ-22648-25-26");
+        assert!(text.starts_with("Docket created successfully. Please refer to the docket number ENQ-22648-25-26.\r\n"));
+        assert!(html.contains("<b>ENQ-22648-25-26</b>"));
+        let subject = "Create a docket for Jaipur Vidyut Vitran Nigam Limited | TN-123";
+        let mail = message("entry@gmail.com", "tender@gmail.com", None, subject, Some("req@mail.gmail.com"), "docket.1323.2@gmail.com", "Tue, 29 Dec 2026 10:00:00 +0000", &text, &html, &[]);
+        for header in ["To: <tender@gmail.com>\r\n", "In-Reply-To: <req@mail.gmail.com>\r\n", "References: <req@mail.gmail.com>\r\n"] {
+            assert!(mail.contains(header), "{header}");
+        }
+        assert!(!mail.contains("Cc:"));
+        let parsed = crate::fetch::parse(mail.as_bytes()).unwrap();
+        assert_eq!(parsed.subject.as_deref(), Some("Re: Create a docket for Jaipur Vidyut Vitran Nigam Limited | TN-123"));
+        assert!(parsed.body_text.unwrap().contains("ENQ-22648-25-26"));
+        assert!(parsed.attachments.is_empty());
+    }
 
     #[test]
     fn the_question_forwards_the_mail_with_its_formatting_and_files() {
@@ -432,7 +490,7 @@ mod tests {
             --r--\r\n\
             --m\r\nContent-Type: application/pdf; name=\"Spec.pdf\"\r\nContent-Disposition: attachment; filename=\"Spec.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQ=\r\n\
             --m--\r\n";
-        let original = forwarded(raw.as_bytes(), "22 Dec 2026, 17:46");
+        let original = forwarded(raw.as_bytes(), "22 Dec 2026, 17:46", &[]);
         assert_eq!(original.header[0], ("From", "Puja <puja@us.com>".to_string()));
         assert_eq!(original.header[3], ("To", "entry@gmail.com".to_string()));
         assert_eq!(original.header[4], ("Cc", "Touhid <enquiry@us.com>".to_string()));
@@ -472,7 +530,7 @@ mod tests {
         assert!(mail.lines().all(|line| !line.starts_with('.')));
 
         // Files too big to send again: left out, and the mail says so.
-        let too_big = forwarded(&raw.replace("JVBERi0xLjQ=", &"QUFB".repeat(FILES_BYTES / 3 + 1)).into_bytes(), "");
+        let too_big = forwarded(&raw.replace("JVBERi0xLjQ=", &"QUFB".repeat(FILES_BYTES / 3 + 1)).into_bytes(), "", &[]);
         assert!(too_big.files.is_empty() && too_big.left_out == 2);
         assert!(question_html(&row, false, &too_big).contains("The 2 file(s) of this mail are too big to send again"));
     }

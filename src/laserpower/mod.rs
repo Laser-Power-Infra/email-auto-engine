@@ -263,7 +263,8 @@ fn tell(queue: &Whatsapp, llm: Option<&Analysis>, mb: &Mailbox, db: &mut postgre
                 println!("    [mail {}] not told on WhatsApp, the LLM check says it is not {}: {why} | {}", mail.id, category.name, mail.subject.as_deref().unwrap_or("(no subject)"));
                 continue;
             }
-            let messages = if to.pdf { whatsapp::documents(&category.name, to, &mb.address, &mail) } else { vec![whatsapp::message(&category.name, to, &mail)] };
+            // The files come from Drive; a Drive failure leaves the mail for the next cycle.
+            let messages = if to.pdf { whatsapp::documents(&category.name, to, &mb.address, &mail, db::parsed(db, mail.id)?) } else { vec![whatsapp::message(&category.name, to, &mail)] };
             // shortcut: if the queue refuses a later file, the earlier ones go again next cycle with the same ids and
             // the notification service drops the repeats
             for message in &messages {
