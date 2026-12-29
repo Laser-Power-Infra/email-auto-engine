@@ -38,6 +38,7 @@ ALTER TABLE emails
     ADD COLUMN IF NOT EXISTS write_note     TEXT,   -- why it was refused, or which file could not be attached
     -- Also 'duplicate' (the same enquiry as mail `same_as`, never written), and for a party not in the list (src/gmail/party.rs):
     -- 'ask_party' (the forwarder is to be asked) -> 'party_asked' (asked; waits for the reply) -> 'waiting' once the reply names it.
+    -- A "Create a docket" request whose sender replies "do not create": 'refused' if not written yet, else 'cancel' -> 'cancelled' (register row deleted).
     ADD COLUMN IF NOT EXISTS same_as        BIGINT, -- the earlier mail this one repeats ('duplicate') or corrects
     ADD COLUMN IF NOT EXISTS party_asked_id TEXT,   -- Message-ID of the engine's question about the party, without < >
     ADD COLUMN IF NOT EXISTS party_asked_at TIMESTAMPTZ,

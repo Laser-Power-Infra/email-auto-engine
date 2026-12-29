@@ -370,6 +370,31 @@ pub fn queue_write(db: &mut Client, email_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// A "do not create" reply (mail `reply`) on the request with this subject: the latest such request of the mailbox that
+/// is not called off yet. Not written yet: refused at once. Written (it has a register row): set to 'cancel', and the
+/// write step deletes the row. The note for the log, or None when no such request was found.
+// shortcut: a call-off that comes while the request waits for a party answer is read as that answer (party.rs), not here
+pub fn call_off(db: &mut Client, reply: &Pending, request: &str) -> Result<Option<String>> {
+    let found = db.query_opt(
+        "SELECT id, sheet_row_id FROM emails WHERE mailbox = $1 AND id <> $2 AND lower(trim(subject)) = lower($3)
+           AND write_state IS NOT NULL AND write_state NOT IN ('cancel', 'cancelled') ORDER BY id DESC LIMIT 1",
+        &[&reply.mailbox, &reply.id, &request],
+    )?;
+    let Some((id, row_id)) = found.map(|r| (r.get::<_, i64>(0), r.get::<_, Option<i64>>(1))) else { return Ok(None) };
+    let (state, note) = match row_id {
+        Some(_) => ("cancel", format!("called off by mail {}: the register row is deleted", reply.id)),
+        None => ("refused", format!("called off by mail {} before it was written", reply.id)),
+    };
+    db.execute("UPDATE emails SET write_state = $2, write_note = $3 WHERE id = $1", &[&id, &state, &note])?;
+    Ok(Some(format!("mail {id} {note}")))
+}
+
+/// The written rows to delete from the register, called off by their sender: (mail id, register row id, Docket No).
+pub fn to_cancel(db: &mut Client) -> Result<Vec<(i64, i64, Option<String>)>> {
+    let rows = db.query("SELECT id, sheet_row_id, docket_no FROM emails WHERE write_state = 'cancel' AND sheet_row_id IS NOT NULL ORDER BY id", &[])?;
+    Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
+}
+
 /// A mail the write step still has work on.
 pub struct ToWrite {
     pub id: i64,

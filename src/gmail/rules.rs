@@ -417,6 +417,45 @@ pub fn entry_request(mail: &Pending, files: &str, parties: &[String]) -> Option<
     Some((kind(subject, &format!("{body}\n{head}")).to_string(), answer))
 }
 
+/// "Create a docket for TAMIL NADU POWER DISTRIBUTION CORPORATION LIMITED | tender No.M.293/2026-27": the tender team's
+/// request for a Laser Tender docket; the authority is the text up to the first "|". Only a subject that starts with it.
+fn docket_for(subject: &str) -> Option<&str> {
+    let subject = subject.trim();
+    let rest = subject.get(..19).filter(|head| head.eq_ignore_ascii_case("create a docket for")).map(|_| &subject[19..])?;
+    let name = rest.split('|').next()?.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+/// A reply on a "Create a docket for" mail: never an enquiry. Gives whether it calls the docket off ("Please do not
+/// create any docket", Ram Mohan Roy's mails of 28 Dec 2026) and the subject of the request it answers.
+pub fn docket_reply(mail: &Pending) -> Option<(bool, &str)> {
+    let subject = mail.subject.as_deref().unwrap_or("").trim();
+    let request = bare(subject);
+    (request != subject && docket_for(request).is_some()).then_some(())?;
+    // The quoted request below says "create" but none of these.
+    let text = mail.body_text.as_deref().unwrap_or("").to_lowercase();
+    Some((["do not create", "don't create", "dont create", "not participating"].iter().any(|words| text.contains(words)), request))
+}
+
+/// The Laser Tender row of a "Create a docket for <authority>" mail, as the staff enter these: no item list, the
+/// authority as party, the tender team's address, the whole subject, and the person the body names as "Assigned To".
+fn tender_docket(mail: &Pending, authority: &str, parties: &[String]) -> Value {
+    // "LIMITED" aside: the dropdown has "TAMILNADU TRANSMISSION CORPORATION" for "TAMIL NADU TRANSMISSION CORPORATION LIMITED".
+    let key = |name: &str| {
+        let key = name.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+        key.trim_end_matches("limited").trim_end_matches("ltd").to_string()
+    };
+    // "TRANSMISSION CORPORATION OF TELANGANA LIMITED (TGTRANSCO)": the dropdown mostly has it without the short form.
+    let short = authority.split('(').next().unwrap_or(authority);
+    let party = parties.iter().find(|party| key(party) == key(authority) || key(party) == key(short));
+    let assigned = mail.body_text.as_deref().unwrap_or("").lines().map(str::trim).find_map(|line| {
+        line.get(..12).filter(|head| head.eq_ignore_ascii_case("assigned to:")).map(|_| line[12..].trim()).filter(|name| !name.is_empty())
+    });
+    let entry = json!({"entry": {"party_name": party, "party_as_written": authority, "customer_email": mail.sender,
+                                 "original_subject": mail.subject.as_deref().map(str::trim), "contact_person": assigned}, "items": []});
+    sheet::proposed(&entry, LASER_TENDER, parties, mail.sent_local.as_deref())
+}
+
 /// What the rules make of one mail.
 pub enum Found {
     /// Not an enquiry the rules can see: no register row.
@@ -440,6 +479,9 @@ pub fn read(mail: &Pending, sheet: &Smartsheet, register: &Register, own: &[Stri
             };
             return Found::Row { kind: LASER_TENDER.into(), row };
         }
+    }
+    if let Some(authority) = docket_for(subject) {
+        return Found::Row { kind: LASER_TENDER.into(), row: tender_docket(mail, authority, &register.parties) };
     }
 
     let text = unquote(mail.body_text.as_deref().unwrap_or(""));
@@ -651,6 +693,32 @@ mod tests {
         assert!(entry_request(&mail("enquiry@us.com", "Re: Enquiry to Quote-BHUNIA ENTERPRISE", "Already entered in smartsheet."), "", &parties).is_none());
         assert!(asks_for_entry("Kindly add the enquiry to the Smartsheet for BENGAL POWER"));
         assert!(!asks_for_entry("Please confirm drawing no. / revision"));
+    }
+
+    #[test]
+    fn the_tender_teams_docket_requests_and_call_offs() {
+        let parties = vec!["TAMIL NADU POWER DISTRIBUTION CORPORATION LIMITED".to_string(), "TRANSMISSION CORPORATION OF TELANGANA LIMITED".to_string()];
+        let body = "Please create a docket number for the new tender as mentioned below:\n\nTender Reference Number: M.293/2026-27\nAssigned To: RAM MOHAN ROY\nSource: NIC";
+        let request = mail("lasertender.one@gmail.com", "Create a docket for Tamil Nadu Power Distribution Corporation Limited | tender No.M.293/2026-27", body);
+        let row = tender_docket(&request, docket_for(request.subject.as_deref().unwrap()).unwrap(), &parties);
+        let e = &row["enquiry"];
+        assert_eq!((e["party"].as_str(), e["type"].as_str(), e["contact_person"].as_str(), e["email"].as_str()),
+                   (Some("TAMIL NADU POWER DISTRIBUTION CORPORATION LIMITED"), Some("Laser Tender"), Some("RAM MOHAN ROY"), Some("lasertender.one@gmail.com")));
+        assert_eq!((e["reference_no"].as_str(), row["items"].as_array().unwrap().len()), (Some("TAM081220261000"), 0));
+        assert_eq!(docket_for("Create a docket for TRANSMISSION CORPORATION OF TELANGANA LIMITED (TGTRANSCO) | tender No.TGPMM11-27/2026"),
+                   Some("TRANSMISSION CORPORATION OF TELANGANA LIMITED (TGTRANSCO)"));
+        let telangana = mail("lasertender.one@gmail.com", "Create a docket for TRANSMISSION CORPORATION OF TELANGANA LIMITED (TGTRANSCO) | tender No.X", "");
+        assert_eq!(tender_docket(&telangana, "TRANSMISSION CORPORATION OF TELANGANA LIMITED (TGTRANSCO)", &parties)["enquiry"]["party"], "TRANSMISSION CORPORATION OF TELANGANA LIMITED");
+        let tantransco = ["TAMILNADU TRANSMISSION CORPORATION".to_string()];
+        assert_eq!(tender_docket(&request, "TAMIL NADU TRANSMISSION CORPORATION LIMITED (TANTRANSCO)", &tantransco)["enquiry"]["party"], "TAMILNADU TRANSMISSION CORPORATION");
+        // A new authority waits for its party, like any enquiry.
+        assert!(tender_docket(&request, "NEW BOARD", &parties)["problems"][0].as_str().unwrap().starts_with("party not in the list"));
+        // The replies: a call-off, and another reply; neither is a request.
+        let off = mail("lasertender.one@gmail.com", "Re: Create a docket for TRANSMISSION CORPORATION OF TELANGANA LIMITED (TGTRANSCO) | tender No.TGPMM11-27/2026",
+                       "Please do not create any docket, as we are not participating in this tender\nas per management's decision.\n\nOn Mon wrote:\n> Please create a docket number");
+        assert_eq!(docket_reply(&off), Some((true, "Create a docket for TRANSMISSION CORPORATION OF TELANGANA LIMITED (TGTRANSCO) | tender No.TGPMM11-27/2026")));
+        assert_eq!(docket_reply(&mail("x@us.com", "Re: Create a docket for A | tender No.1", "Docket no. is ENQ-1.\n> Please create a docket")).map(|r| r.0), Some(false));
+        assert_eq!(docket_reply(&request), None);
     }
 
     fn mail(sender: &str, subject: &str, body: &str) -> Pending {

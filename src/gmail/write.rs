@@ -55,6 +55,14 @@ fn post(agent: &ureq::Agent, token: &str, path: &str, content_type: &str, file_n
     answer(status, &response.body_mut().read_to_string().unwrap_or_default())
 }
 
+/// DELETE on the API.
+fn delete(agent: &ureq::Agent, token: &str, path: &str) -> std::result::Result<Value, Fail> {
+    let sent = agent.delete(format!("{API}/{path}")).header("Authorization", format!("Bearer {token}")).call();
+    let mut response = sent.map_err(|e| Fail::Wait(format!("Smartsheet could not be reached: {e}")))?;
+    let status = response.status().as_u16();
+    answer(status, &response.body_mut().read_to_string().unwrap_or_default())
+}
+
 /// A file name as a header can carry it: dashes and quotes made plain, any other character outside ASCII as "_".
 // shortcut: Smartsheet then shows "Pang - Leh" for "Pang – Leh"; send an encoded name if people ever need the exact one
 fn header_name(name: &str) -> String {
@@ -429,7 +437,8 @@ pub fn run(cfg: &Smartsheet, db: &mut postgres::Client) -> Result<usize> {
         return Ok(0);
     };
     let waiting = db::to_write(db, PER_CYCLE)?;
-    if waiting.is_empty() && !backfill_due() {
+    let cancels = db::to_cancel(db)?;
+    if waiting.is_empty() && cancels.is_empty() && !backfill_due() {
         return Ok(0);
     }
     let agent = crate::gmail::analyse::http_agent();
@@ -440,6 +449,22 @@ pub fn run(cfg: &Smartsheet, db: &mut postgres::Client) -> Result<usize> {
     let register = columns(&agent, &token, cfg.enquiry_sheet).map_err(wait)?;
     let items = columns(&agent, &token, items_sheet).map_err(wait)?;
     let sheets = Sheets { agent, token, cfg, items_sheet, register, items };
+    // Called off by the sender after its row went in: the row is deleted.
+    // shortcut: only "Create a docket" rows are called off, and they have no item rows; delete those too if that changes
+    for (id, row_id, docket) in cancels {
+        let docket = docket.unwrap_or_else(|| format!("row {row_id}"));
+        match delete(&sheets.agent, &sheets.token, &format!("sheets/{}/rows?ids={row_id}&ignoreRowsNotFound=true", cfg.enquiry_sheet)) {
+            Ok(_) => {
+                db::write_progress(db, id, "cancelled", None, None, Some(&format!("called off: {docket} deleted from the register")))?;
+                println!("[mail {id}] called off: {docket} deleted from the register");
+            }
+            Err(Fail::Refused(why)) => {
+                db::write_progress(db, id, "refused", None, None, Some(&format!("called off, but {docket} could not be deleted: {why}")))?;
+                println!("[mail {id}] called off, but {docket} could not be deleted, left for a person: {why}");
+            }
+            Err(Fail::Wait(why)) => return Err(format!("the call-off of mail {id} waits: {why}").into()),
+        }
+    }
     let mut written = 0;
     for mail in waiting {
         let subject = serde_json::from_str::<Value>(&mail.row).ok().and_then(|row| row["enquiry"]["subject"].as_str().map(String::from)).unwrap_or_default();

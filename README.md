@@ -544,6 +544,23 @@ flowchart TD
 3. The colleague's email is used as the enquiry's email, as for GeM dockets. Our own address is never used to look up the party.
 4. From there it goes like any enquiry: duplicate check, party check, form, items.
 
+### 3b. The tender team asks "Create a docket for <authority> | tender No. …" (lasertender.one@gmail.com)
+
+```mermaid
+flowchart TD
+    T1["Step 1: a mail whose subject starts with<br/>'Create a docket for AUTHORITY | tender No. …'"] --> T2["Step 2: a Laser Tender row at once, no item list:<br/>party = the authority, the sender's email, the whole subject,<br/>contact = the 'Assigned To' name"]
+    T2 --> T3{"Step 3: is the authority in our party list?"}
+    T3 -->|"yes"| T4["Entered, with the mail's print and files"]
+    T3 -->|"no"| T5["The sender is asked for the party (flow 2)"]
+    T6["A 'Re:' on it that says 'do not create'<br/>or 'not participating'"] --> T7{"Is the request already entered?"}
+    T7 -->|"no"| T8["The request is refused: never entered"]
+    T7 -->|"yes"| T9["Its register row is deleted<br/>(write_state cancelled)"]
+```
+
+1. Ram Mohan Roy's mails: the authority in the subject is the party when our list writes it the same way (case, spaces, "LIMITED" and a short form in brackets aside). Otherwise the sender is asked for the party.
+2. The Reference No is made as for any enquiry (party + date and time of the mail). Nothing waits: the row goes in within minutes.
+3. Any "Re:" on such a request is never an enquiry. One that calls the docket off ("Please do not create any docket", "not participating") stops the request if it is not entered yet, or deletes its register row if it is. The log says `called off: ENQ-… deleted from the register`.
+
 ### 4. Reverse auction mails (Puja's Inbox)
 
 ```mermaid
@@ -676,6 +693,7 @@ The times are on the India clock. A mail's time is when it reached the mailbox.
   - *Type:* `Laser Tender` for a GeM bid number; `Tender` when the mail has a tender word (tender, NIT, bid, BOQ, EMD, or a number like EMSL00379); else `Purchase`.
   - *Contact person and number:* the name and the first Indian mobile number under the first "Regards" of the customer's message; without a signature, the sender's display name and the first mobile number in the message.
   - *Tender dockets:* a "Create the docket | number | buyer" mail from `gem_sender` gets its row without an item list.
+  - *The tender team's dockets* (flow 3b): a mail whose subject starts with "Create a docket for <authority> | tender No. …" gets a Laser Tender row without an item list.
   - *Reminders:* a later mail in a thread that already has a row still gets one, with the problem `same thread as mail N`.
 - **Item list by rules:** from a table that has a quantity column and a description column, first in an Excel attachment, else in the mail's HTML body. Free text and PDF tables are not read by rules.
 - **The LLM fills only what the rules left empty** (`[analysis]` on): the item list, the party of a new address (picked from the short list, never from the whole dropdown), the contact person and number. For a mail without a forwarded message it is also asked who the customer is; if it finds one, the rules carry on from there. A field the rules filled is never asked for and never overwritten. `analysis->'by'` says for each field who filled it: `rules`, `llm` or `nobody`.

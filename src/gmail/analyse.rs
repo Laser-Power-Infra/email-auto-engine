@@ -443,6 +443,17 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
         // Counted before anything of the mail is read: a file that kills the program (catch_unwind does not stop
         // a stack overflow or running out of memory) must not be first in line again after every restart.
         db::tries(db, mail.id, 1)?;
+        // A reply on a tender team's "Create a docket for" mail is never an enquiry; "do not create" calls the docket off.
+        if let Some((calls_off, request)) = rules::docket_reply(&mail) {
+            match calls_off.then(|| db::call_off(db, &mail, request)).transpose()? {
+                Some(Some(note)) => println!("[mail {}] {note}", mail.id),
+                Some(None) => println!("[mail {}] says do not create a docket, but no earlier \"{request}\" mail is in line or written", mail.id),
+                None => log_no_row(&mail),
+            }
+            db::save_analysis(db, mail.id, "other", &other, &[], None, None)?;
+            done += 1;
+            continue;
+        }
         // `kind` stays open for a mail without a forwarded message: only the LLM can say who the customer is.
         let (mut kind, mut answer) = match rules::read(&mail, sheet, &register, own) {
             Found::Enquiry { kind, answer } => (Some(kind), answer),
@@ -455,11 +466,15 @@ pub fn run(llm: Option<&Analysis>, sheet: &Smartsheet, own: &[String], mailboxes
                     log_no_row(&mail);
                 }
                 let write = sheet.write && category.is_some() && crate::gmail::sheet::writable(&row);
+                // A tender docket whose authority is not in the dropdown: the sender is asked for the party (party.rs).
+                let ask = sheet.write && sheet.ask_party_cc.is_some() && category.is_some() && crate::gmail::sheet::held_for_party(&row);
                 let row = category.is_some().then(|| row.to_string());
                 let category = category.unwrap_or("other".into());
                 db::save_analysis(db, mail.id, &category, &json!({"category": category}).to_string(), &[], row.as_deref(), None)?;
                 if write {
                     db::queue_write(db, mail.id)?;
+                } else if ask {
+                    db::ask_party(db, mail.id)?;
                 }
                 done += 1;
                 continue;
