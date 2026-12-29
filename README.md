@@ -552,7 +552,7 @@ flowchart TD
     T1["Step 1: a mail whose subject starts with<br/>'Create a docket for AUTHORITY | tender No. …'"] --> T2["Step 2: a Laser Tender row at once, no item list:<br/>party = the authority, the sender's email, the whole subject,<br/>contact = the 'Assigned To' name"]
     T2 --> T3{"Step 3: is the authority in our party list?"}
     T3 -->|"yes"| T4["Entered, with the mail's print and files"]
-    T4 --> T10["Step 4: a reply on the request, to its sender:<br/>'Docket created successfully. Please refer to<br/>the docket number ENQ-…'"]
+    T4 --> T10["Step 4: a reply on the request, to its sender, Cc Chandan:<br/>'Docket created successfully. Please refer to<br/>the docket number ENQ-…'"]
     T3 -->|"no"| T5["The sender is asked for the party (flow 2)"]
     T6["A 'Re:' on it that says 'do not create'<br/>or 'not participating'"] --> T7{"Is the request already entered?"}
     T7 -->|"no"| T8["The request is refused: never entered"]
@@ -562,7 +562,7 @@ flowchart TD
 1. Ram Mohan Roy's mails: the authority in the subject is the party when our list writes it the same way (case, spaces, "LIMITED" and a short form in brackets aside). Otherwise the sender is asked for the party.
 2. The Reference No is made as for any enquiry (party + date and time of the mail). Nothing waits: the row goes in within minutes.
 3. Any "Re:" on such a request is never an enquiry. One that calls the docket off ("Please do not create any docket", "not participating") stops the request if it is not entered yet, or deletes its register row if it is. The log says `called off: ENQ-… deleted from the register`.
-4. Once the row has its Docket No, laserentry replies on the request (same thread, to the sender only, no Cc): "Docket created successfully. Please refer to the docket number ENQ-…". Once per mail (`emails.docket_told_at`); a failed send is tried again next cycle. Log: `[mail 1323] told lasertender.one@gmail.com that ENQ-22648-25-26 is created`. Dockets made before 30 Dec 2026 got no reply. A docket called off after the reply gets no second mail.
+4. Once the row has its Docket No, laserentry replies on the request (same thread, to the sender, Cc chandan@laserpowerinfra.com): "Docket created successfully. Please refer to the docket number ENQ-…". Once per mail (`emails.docket_told_at`); a failed send is tried again next cycle. Log: `[mail 1323] told lasertender.one@gmail.com that ENQ-22648-25-26 is created`. Dockets made before 30 Dec 2026 got no reply. A docket called off after the reply gets no second mail.
 
 ### 4. Reverse auction mails (Puja's Inbox)
 

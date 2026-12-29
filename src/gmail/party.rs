@@ -426,6 +426,10 @@ fn stamp(kind: &str, id: i64, address: &str) -> Result<(String, String)> {
     Ok((message_id, mail_parser::DateTime::from_timestamp(now.as_secs() as i64).to_rfc822()))
 }
 
+/// Always in Cc of the reply on a docket request.
+// shortcut: in the code, not config.toml (the server's config is edited by hand); move it there if it changes often
+const DOCKET_CC: &str = "chandan@laserpowerinfra.com";
+
 /// The reply on a tender team's docket request once its row is in: text and HTML. Change the wording here.
 fn docket_text(docket: &str) -> (String, String) {
     let text = format!("Docket created successfully. Please refer to the docket number {docket}.\r\n{SIGNATURE}");
@@ -433,7 +437,7 @@ fn docket_text(docket: &str) -> (String, String) {
     (text, html)
 }
 
-/// Each "Create a docket for" mail whose register row is in gets a reply on the same mail, to its sender only, with
+/// Each "Create a docket for" mail whose register row is in gets a reply on the same mail, to its sender (Cc DOCKET_CC), with
 /// the Docket No. Once per mail; a failed send stops here and is tried again next cycle. Returns how many went out.
 // shortcut: a docket called off after this reply gets no second mail; add one if the tender team asks for it
 pub fn tell_dockets(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
@@ -445,8 +449,10 @@ pub fn tell_dockets(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
         let (message_id, date) = stamp("docket", mail.id, &mb.address)?;
         let (text, html) = docket_text(&mail.docket);
         let subject = mail.subject.as_deref().unwrap_or("");
-        let reply = message(&mb.address, &mail.sender, None, subject, mail.message_id.as_deref(), &message_id, &date, &text, &html, &[]);
-        send(&host, &mb.address, &password, &[&mail.sender], &reply).map_err(|e| format!("the docket reply on mail {}: {e}", mail.id))?;
+        let cc = Some(DOCKET_CC).filter(|cc| !cc.eq_ignore_ascii_case(&mail.sender));
+        let reply = message(&mb.address, &mail.sender, cc, subject, mail.message_id.as_deref(), &message_id, &date, &text, &html, &[]);
+        let recipients: Vec<&str> = std::iter::once(mail.sender.as_str()).chain(cc).collect();
+        send(&host, &mb.address, &password, &recipients, &reply).map_err(|e| format!("the docket reply on mail {}: {e}", mail.id))?;
         db::docket_told(db, mail.id)?;
         println!("[mail {}] told {} that {} is created, by a reply on the mail", mail.id, mail.sender, mail.docket);
     }
@@ -463,11 +469,11 @@ mod tests {
         assert!(text.starts_with("Docket created successfully. Please refer to the docket number ENQ-22648-25-26.\r\n"));
         assert!(html.contains("<b>ENQ-22648-25-26</b>"));
         let subject = "Create a docket for Jaipur Vidyut Vitran Nigam Limited | TN-123";
-        let mail = message("entry@gmail.com", "tender@gmail.com", None, subject, Some("req@mail.gmail.com"), "docket.1323.2@gmail.com", "Tue, 29 Dec 2026 10:00:00 +0000", &text, &html, &[]);
+        let mail = message("entry@gmail.com", "tender@gmail.com", Some(DOCKET_CC), subject, Some("req@mail.gmail.com"), "docket.1323.2@gmail.com", "Tue, 29 Dec 2026 10:00:00 +0000", &text, &html, &[]);
         for header in ["To: <tender@gmail.com>\r\n", "In-Reply-To: <req@mail.gmail.com>\r\n", "References: <req@mail.gmail.com>\r\n"] {
             assert!(mail.contains(header), "{header}");
         }
-        assert!(!mail.contains("Cc:"));
+        assert!(mail.contains("Cc: <chandan@laserpowerinfra.com>\r\n"));
         let parsed = crate::fetch::parse(mail.as_bytes()).unwrap();
         assert_eq!(parsed.subject.as_deref(), Some("Re: Create a docket for Jaipur Vidyut Vitran Nigam Limited | TN-123"));
         assert!(parsed.body_text.unwrap().contains("ENQ-22648-25-26"));
