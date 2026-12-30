@@ -544,7 +544,7 @@ pub fn asked(db: &mut Client, id: i64, message_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// A tender team's "Create a docket for" mail whose register row is in: its sender gets a reply with the number.
+/// A mail whose register row is in: its sender gets a reply with the Docket No.
 pub struct DocketToTell {
     pub id: i64,
     pub mailbox: String,
@@ -552,16 +552,18 @@ pub struct DocketToTell {
     pub subject: Option<String>,
     pub message_id: Option<String>,
     pub docket: String,
+    /// The row's `problems` (`entry_proposed`), as JSON text: what was not clear.
+    pub problems: Option<String>,
 }
 
-/// The SQL test of a docket request whose sender is still to be told its Docket No (as `rules::docket_for` reads it).
-const TO_TELL: &str = "write_state IN ('written', 'done') AND docket_no IS NOT NULL AND docket_told_at IS NULL
-     AND lower(btrim(subject)) LIKE 'create a docket for%'";
+/// The SQL test of a written mail whose sender is still to be told its Docket No: an enquiry as well as a tender
+/// team's "Create a docket for" request.
+const TO_TELL: &str = "write_state IN ('written', 'done') AND docket_no IS NOT NULL AND docket_told_at IS NULL";
 
-/// The docket requests to answer, oldest first.
+/// The written mails to answer, oldest first.
 pub fn dockets_to_tell(db: &mut Client) -> Result<Vec<DocketToTell>> {
-    let rows = db.query(&format!("SELECT id, mailbox, sender, subject, message_id, docket_no FROM emails WHERE {TO_TELL} ORDER BY id LIMIT 20"), &[])?;
-    Ok(rows.iter().map(|r| DocketToTell { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), docket: r.get(5) }).collect())
+    let rows = db.query(&format!("SELECT id, mailbox, sender, subject, message_id, docket_no, (entry_proposed->'problems')::text FROM emails WHERE {TO_TELL} ORDER BY id LIMIT 20"), &[])?;
+    Ok(rows.iter().map(|r| DocketToTell { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), docket: r.get(5), problems: r.get(6) }).collect())
 }
 
 /// The reply with the Docket No went out: never again for this mail.

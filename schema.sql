@@ -49,8 +49,9 @@ ALTER TABLE emails
 
 CREATE INDEX IF NOT EXISTS emails_thread ON emails (mailbox, thread_id);
 
--- When the sender of a "Create a docket for" mail got the reply with its Docket No (party.rs). Added once: the
--- dockets made before the reply existed are marked told then, so they get no late mail.
+-- When the sender of a written mail got the reply with its Docket No (party.rs): until 30 Dec 2026 only a "Create a
+-- docket for" mail, since then every written enquiry. Added once: the dockets made before the reply existed are
+-- marked told then, so they get no late mail.
 DO $$ BEGIN
     IF NOT EXISTS (SELECT 1 FROM information_schema.columns
                    WHERE table_schema = current_schema() AND table_name = 'emails' AND column_name = 'docket_told_at') THEN
