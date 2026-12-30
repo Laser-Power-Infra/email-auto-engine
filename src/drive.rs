@@ -4,11 +4,10 @@
 //! link can view", and what is put inside it is shared the same way.
 
 use crate::fetch::{Attachment, Parsed};
-use crate::gmail::analyse::{carried, http_agent, secret};
+use crate::gmail::analyse::{carried, http_agent};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Sent = std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>;
@@ -21,7 +20,6 @@ pub const FOLDER_NAME: &str = "Email engine";
 struct Drive {
     agent: ureq::Agent,
     folder: String,
-    token: Option<(String, Instant)>,
     /// Mailbox -> its subfolder, found once per run.
     subfolders: HashMap<String, String>,
 }
@@ -51,23 +49,11 @@ fn create_folder(agent: &ureq::Agent, token: &str, name: &str, parent: Option<&s
 
 impl Drive {
     fn new(folder: &str) -> Drive {
-        Drive { agent: http_agent(), folder: folder.into(), token: None, subfolders: HashMap::new() }
+        Drive { agent: http_agent(), folder: folder.into(), subfolders: HashMap::new() }
     }
 
-    /// A fresh access token from the refresh token, kept until 5 minutes before it ends.
     fn token(&mut self) -> Result<String> {
-        if let Some((token, until)) = &self.token
-            && Instant::now() < *until
-        {
-            return Ok(token.clone());
-        }
-        let (id, key, refresh) = (secret("GOOGLE_CLIENT_ID")?, secret("GOOGLE_CLIENT_SECRET")?, secret("GOOGLE_REFRESH_TOKEN")?);
-        let form = [("client_id", id.as_str()), ("client_secret", key.as_str()), ("refresh_token", refresh.as_str()), ("grant_type", "refresh_token")];
-        let got = ok("log in (GOOGLE_REFRESH_TOKEN)", read(self.agent.post("https://oauth2.googleapis.com/token").send_form(form))?)?;
-        let token = got["access_token"].as_str().ok_or("Google login: no access_token in the answer")?.to_string();
-        let seconds = got["expires_in"].as_u64().unwrap_or(3600).saturating_sub(300);
-        self.token = Some((token.clone(), Instant::now() + Duration::from_secs(seconds)));
-        Ok(token)
+        crate::google::access_token("GOOGLE_REFRESH_TOKEN")
     }
 
     /// The mailbox's folder inside the main folder, made the first time it is needed.

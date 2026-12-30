@@ -1,4 +1,5 @@
 use crate::{config::Mailbox, db};
+use base64::Engine;
 use imap::types::NameAttribute;
 use mail_parser::MessageParser;
 use std::collections::{BTreeSet, HashMap};
@@ -151,9 +152,14 @@ fn raw_command(stream: &mut BufReader<TlsStream>, tag: &str, command: &str) -> R
         if stream.read_line(&mut line)? == 0 {
             return Err("mail server closed the connection".into());
         }
+        // A refused XOAUTH2 login: the server sends "+ <reason>" and waits for an empty line before its "NO".
+        if line.starts_with('+') {
+            stream.get_mut().write_all(b"\r\n")?;
+            continue;
+        }
         match line.strip_prefix(tag).and_then(|rest| rest.strip_prefix(' ')) {
             Some(status) if status.starts_with("OK") => return Ok(answer),
-            // Only the command's first word goes into the error: a LOGIN line carries the password.
+            // Only the command's first word goes into the error: a LOGIN line carries the password, AUTHENTICATE the token.
             Some(status) => return Err(format!("mail server refused {}: {}", command.split(' ').next().unwrap_or(""), status.trim()).into()),
             None => answer += &line,
         }
@@ -166,7 +172,11 @@ pub fn fetch_gmail_thread_ids(mb: &Mailbox, folder: &str, uids: &BTreeSet<u32>) 
     let quoted = |text: &str| format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
     let mut stream = BufReader::new(tls_stream(mb)?);
     stream.read_line(&mut String::new())?; // greeting
-    raw_command(&mut stream, "t1", &format!("LOGIN {} {}", quoted(&mb.address), quoted(&password(mb)?)))?;
+    let login = match xoauth2(mb)? {
+        Some(sign_in) => format!("AUTHENTICATE XOAUTH2 {}", base64::engine::general_purpose::STANDARD.encode(sign_in.0)),
+        None => format!("LOGIN {} {}", quoted(&mb.address), quoted(&password(mb)?)),
+    };
+    raw_command(&mut stream, "t1", &login)?;
     raw_command(&mut stream, "t2", &format!("EXAMINE {}", quoted(folder)))?;
     let mut ids = HashMap::new();
     let uids: Vec<String> = uids.iter().map(u32::to_string).collect();
@@ -203,6 +213,28 @@ fn password(mb: &Mailbox) -> Result<String> {
     std::env::var(&mb.password_env).map_err(|_| format!("{} is not set (put it in .env)", mb.password_env).into())
 }
 
+/// The login of a mailbox with `token_env`: a Google sign-in in place of an app password, in the form Gmail's
+/// XOAUTH2 login wants it.
+// shortcut: Gmail ends a session when its token ends (5 to 60 minutes); a longer first read is cut and goes on next cycle
+struct Xoauth2(String);
+
+impl imap::Authenticator for Xoauth2 {
+    type Response = String;
+    fn process(&self, _challenge: &[u8]) -> String {
+        self.0.clone()
+    }
+}
+
+fn xoauth2_line(address: &str, token: &str) -> String {
+    format!("user={address}\x01auth=Bearer {token}\x01\x01")
+}
+
+/// None = the mailbox logs in with its app password.
+fn xoauth2(mb: &Mailbox) -> Result<Option<Xoauth2>> {
+    let Some(token_env) = &mb.token_env else { return Ok(None) };
+    Ok(Some(Xoauth2(xoauth2_line(&mb.address, &crate::google::access_token(token_env)?))))
+}
+
 fn tls_stream(mb: &Mailbox) -> Result<TlsStream> {
     let addr = (mb.host.as_str(), 993).to_socket_addrs()?.next().ok_or("mail host not found")?;
     let tcp = TcpStream::connect_timeout(&addr, TIMEOUT)?;
@@ -213,10 +245,13 @@ fn tls_stream(mb: &Mailbox) -> Result<TlsStream> {
 }
 
 pub fn connect(mb: &Mailbox) -> Result<Session> {
-    let password = password(mb)?;
     let mut client = imap::Client::new(tls_stream(mb)?);
     client.read_greeting()?;
-    client.login(&mb.address, password).map_err(|(e, _)| e.into())
+    match xoauth2(mb)? {
+        // Google took the token but Gmail refuses it: it is the sign-in of another account, or one without mail access.
+        Some(sign_in) => client.authenticate("XOAUTH2", &sign_in).map_err(|(e, _)| format!("{e} (the Google sign-in must be the one of {}, made with mail-login.ps1)", mb.address).into()),
+        None => client.login(&mb.address, password(mb)?).map_err(|(e, _)| e.into()),
+    }
 }
 
 pub fn has_gmail_ids(session: &mut Session) -> Result<bool> {
@@ -382,6 +417,14 @@ mod tests {
         // A mail without files stays as it is.
         let plain = b"From: a@b.in\r\nSubject: hi\r\n\r\nhello\r\n";
         assert_eq!(without_files(plain), plain.to_vec());
+    }
+
+    #[test]
+    fn google_sign_in_login_line() {
+        // The example of Google's XOAUTH2 page, as it goes over the line (base64).
+        let line = xoauth2_line("someuser@example.com", "ya29.vF9dft4qmTc2Nvb3RlckBhdHRhdmlzdGEuY29tCg");
+        let sent = base64::engine::general_purpose::STANDARD.encode(line);
+        assert_eq!(sent, "dXNlcj1zb21ldXNlckBleGFtcGxlLmNvbQFhdXRoPUJlYXJlciB5YTI5LnZGOWRmdDRxbVRjMk52YjNSbGNrQmhkSFJoZG1semRHRXVZMjl0Q2cBAQ==");
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod db;
 mod drive;
 mod fetch;
 mod gmail;
+mod google;
 mod laserpower;
 mod text;
 mod ui;

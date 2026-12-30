@@ -28,6 +28,9 @@ address       = "someone@laserpowerinfra.com"
 flow          = "laserpower"
 host          = "imap.gmail.com"
 password_env  = "MAILBOX_B_PASSWORD"
+# A mailbox without 2-Step Verification has no app password. It logs in with a Google sign-in: this line in place of
+# password_env, and its .env line is made by mail-login.ps1 (README section 1). Only for flow = "laserpower".
+# token_env   = "MAILBOX_B_TOKEN"
 sent_to       = ["entry.mailbox@gmail.com", "enquiry@laserpowerinfra.com"]
 # Inbox mails from these that went to a `sent_to` address go to the API too (a colleague's forward). Default: the mailbox's own domain.
 # relay_inbox_from = ["@laserpowerinfra.com"]

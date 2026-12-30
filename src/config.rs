@@ -161,7 +161,12 @@ pub struct Mailbox {
     #[serde(default)]
     pub flow: Flow,
     pub host: String,
+    /// The `.env` line with the mailbox's app password. Left out when `token_env` is there.
+    #[serde(default)]
     pub password_env: String,
+    /// In its place, for a mailbox without 2-Step Verification (no app password can exist there): the `.env` line with
+    /// the mailbox's Google sign-in token, made by `mail-login.ps1`.
+    pub token_env: Option<String>,
     /// false = do not read the Inbox (for a mailbox whose mails are only wanted from Trash).
     #[serde(default = "yes")]
     pub include_inbox: bool,
@@ -225,6 +230,14 @@ pub fn load(path: &str) -> Result<Config, Box<dyn std::error::Error>> {
 fn from_text(text: &str) -> Result<Config, Box<dyn std::error::Error>> {
     let cfg: Config = toml::from_str(text)?;
     for mb in &cfg.mailbox {
+        if mb.password_env.is_empty() == mb.token_env.is_none() {
+            return Err(format!("{}: needs password_env (an app password) or token_env (a Google sign-in), one of the two", mb.address).into());
+        }
+        // shortcut: the mails the engine sends (party.rs, SMTP) log in with the app password only; teach `send` XOAUTH2
+        // when a sales mailbox must work without 2-Step Verification
+        if mb.flow == Flow::Gmail && mb.token_env.is_some() {
+            return Err(format!("{}: token_env is only for a mailbox with flow = \"laserpower\"; a sales mailbox sends its mails with password_env", mb.address).into());
+        }
         match mb.flow {
             Flow::Gmail => {
                 if mb.senders.is_empty() {
@@ -323,6 +336,13 @@ mod tests {
         assert!(cfg.mailbox[1].since.is_none() && cfg.mailbox[2].since.is_none());
         assert!(refused(text.replace("    { name = \"tender_clarification\", words = [\"Clarification\", \"Required document\"] },", "")).contains("a sent_to list or categories"));
         assert!(refused(text.replace("flow          = \"laserpower\"", "senders = [\"a@b.com\"]")).contains("are only for"));
+        // A Laser Power mailbox may log in with a Google sign-in in place of the app password. A sales mailbox may not
+        // (it also sends mail), and a mailbox needs one of the two, not both and not none.
+        let signed_in = super::from_text(&text.replace("password_env  = \"MAILBOX_B_PASSWORD\"", "token_env = \"MAILBOX_B_TOKEN\"")).unwrap();
+        assert_eq!((signed_in.mailbox[1].token_env.as_deref(), signed_in.mailbox[1].password_env.as_str()), (Some("MAILBOX_B_TOKEN"), ""));
+        assert!(refused(text.replace("password_env  = \"MAILBOX_A_PASSWORD\"", "token_env = \"MAILBOX_A_TOKEN\"")).contains("token_env is only for"));
+        assert!(refused(text.replace("password_env  = \"MAILBOX_B_PASSWORD\"", "")).contains("one of the two"));
+        assert!(refused(text.replace("password_env  = \"MAILBOX_C_PASSWORD\"", "password_env  = \"MAILBOX_C_PASSWORD\"\ntoken_env = \"T\"")).contains("one of the two"));
         // Each mailbox has its own Inbox categories. One named like the sent mails, or with a word that fits everything, is refused.
         let names = |mailbox: usize| cfg.mailbox[mailbox].categories.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
         assert_eq!((names(1), names(2)), (vec!["reverse_auction".to_string()], vec!["tender_clarification".to_string()]));

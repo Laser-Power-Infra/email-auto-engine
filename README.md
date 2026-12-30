@@ -22,6 +22,26 @@ For each mailbox:
 
 For a company (Google Workspace) mailbox the admin must allow IMAP and app passwords.
 
+### A mailbox without 2-Step Verification: sign in with Google
+
+An app password exists only while the mailbox has 2-Step Verification. A mailbox without it logs in with a **Google sign-in** (OAuth): its owner signs in once on Google's own page and allows the engine to read the mail. The engine keeps the token Google gives for that, never the password. This is only for a `flow = "laserpower"` mailbox, which is only read. A sales mailbox also sends mail, with its app password, so it keeps 2-Step Verification.
+
+Once, for all mailboxes: `.env` holds `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (the client of the Drive login, section 10). In Google Cloud Console → Google Auth Platform → Audience, that project must be **In production** (or **Internal**). In **Testing** Google cancels every sign-in after 7 days.
+
+For each mailbox, on a PC with a browser, in the project folder:
+
+```
+.\mail-login.ps1 puja.agarwal@laserpowerinfra.com LASER_PUJA_TOKEN
+```
+
+1. A browser opens Google's sign-in page. The owner signs in as that mailbox and clicks **Allow**, with the mail access ticked. If Google first says it has not verified the app: Advanced → Go to the app.
+2. The script checks that the right mailbox signed in and writes the line `LASER_PUJA_TOKEN=...` in `.env`.
+3. In `config.toml`, in that mailbox's block, put `token_env = "LASER_PUJA_TOKEN"` in place of its `password_env` line.
+4. Test it with `--check` (section 3). Only then turn 2-Step Verification off for the mailbox.
+5. On the server: the same line in `.env.production`, the same change in `config.toml`, then `docker compose up -d --force-recreate email-auto-engine`.
+
+**When the sign-in stops.** Google cancels it when the mailbox's password is changed, when the owner removes the engine's access in the Google account, or after six months without use. The log then says `Google login (LASER_PUJA_TOKEN): the sign-in is no longer valid`, for that mailbox only; the others go on. Run the script again and repeat step 5. If Google says the access is blocked by the administrator, the Workspace admin must allow the client (Admin console → Security → API controls → App access control, mark it Trusted).
+
 ## 2. Fill in the two settings files
 
 1. Copy `.env.example` to `.env` and paste the app passwords (`MAILBOX_A_PASSWORD`, `MAILBOX_B_PASSWORD`) and, for the sales register, a Smartsheet token as `SMARTSHEET_API_TOKEN`. Only if you switch the LLM step on, also paste a Claude API key from <https://platform.claude.com> as `ANTHROPIC_API_KEY`. `.env` is never committed.
@@ -147,6 +167,9 @@ Once, by hand, on the server:
      ```
      DATABASE_URL=postgres://<user>:<password>@postgres:5432/email_engine
      LASER_ONE_PASSWORD=<app password of the mailbox>
+     LASER_PUJA_TOKEN=<Google sign-in token of a mailbox with token_env, copied from the PC's .env (section 1)>
+     GOOGLE_CLIENT_ID=<needed for a token_env mailbox and for Drive>
+     GOOGLE_CLIENT_SECRET=<the same>
      SMARTSHEET_API_TOKEN=<token>
      CLAUDE_API_KEY=<key, only if [analysis] is on in config.toml>
      ```
@@ -723,6 +746,8 @@ Which part of the code does which step, for whoever changes it.
 | `src/fetch.rs` | Opens each folder read-only and finds the mails that arrived since the last check. Saves the ones from listed senders, and colleagues' replies to a party question. |
 | `src/db.rs`, `schema.sql` | The tables: `emails` (one row per saved mail, with its proposed row and `write_state`), `attachments`, `folder_state` (how far each folder was read), `relayed` (one note per Laser Power mail given to the POST API). |
 | `src/drive.rs` | Puts each file, and a sales mail's PDF print, on Google Drive. The database keeps the link. |
+| `src/google.rs` | The Google sign-in (OAuth) of Drive and of a mailbox with `token_env`: a fresh one-hour access token from the token in `.env`. |
+| `mail-login.ps1` | Run by hand: signs a mailbox in with Google and writes its token in `.env` (section 1). |
 | `src/text.rs` | Takes the text out of PDF and Excel attachments and cuts it into parts. |
 | **`src/gmail/`: sales enquiries** | The work on the mails of the `flow = "gmail"` mailboxes. |
 | `src/gmail/rules.rs` | Reads the mail by fixed rules: customer, date, subject, party, type, contact, item table, and a colleague's "entry in smartsheet" request. |
