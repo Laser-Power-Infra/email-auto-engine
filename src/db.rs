@@ -552,8 +552,6 @@ pub struct DocketToTell {
     pub subject: Option<String>,
     pub message_id: Option<String>,
     pub docket: String,
-    /// The row's `problems` (`entry_proposed`), as JSON text: what was not clear.
-    pub problems: Option<String>,
 }
 
 /// The SQL test of a written mail whose sender is still to be told its Docket No: an enquiry as well as a tender
@@ -562,8 +560,8 @@ const TO_TELL: &str = "write_state IN ('written', 'done') AND docket_no IS NOT N
 
 /// The written mails to answer, oldest first.
 pub fn dockets_to_tell(db: &mut Client) -> Result<Vec<DocketToTell>> {
-    let rows = db.query(&format!("SELECT id, mailbox, sender, subject, message_id, docket_no, (entry_proposed->'problems')::text FROM emails WHERE {TO_TELL} ORDER BY id LIMIT 20"), &[])?;
-    Ok(rows.iter().map(|r| DocketToTell { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), docket: r.get(5), problems: r.get(6) }).collect())
+    let rows = db.query(&format!("SELECT id, mailbox, sender, subject, message_id, docket_no FROM emails WHERE {TO_TELL} ORDER BY id LIMIT 20"), &[])?;
+    Ok(rows.iter().map(|r| DocketToTell { id: r.get(0), mailbox: r.get(1), sender: r.get(2), subject: r.get(3), message_id: r.get(4), docket: r.get(5) }).collect())
 }
 
 /// The reply with the Docket No went out: never again for this mail.

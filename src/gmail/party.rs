@@ -430,34 +430,14 @@ fn stamp(kind: &str, id: i64, address: &str) -> Result<(String, String)> {
 // shortcut: in the code, not config.toml (the server's config is edited by hand); move it there if it changes often
 const DOCKET_CC: &str = "chandan@laserpowerinfra.com";
 
-/// What the sender is asked to check on the row, from its `problems` (JSON text): an item that was left out of the
-/// item list because its quantity or unit is not clear, and an item list that was not read or may be incomplete.
-/// The engine's other notes (the same thread already has a row) are not for the sender.
-fn to_check(problems: Option<&str>) -> Vec<String> {
-    let problems: Vec<String> = problems.and_then(|json| serde_json::from_str(json).ok()).unwrap_or_default();
-    let line = |problem: String| if problem.starts_with("item \"") { format!("{problem}. It is not entered in the item list.") } else { problem };
-    problems.into_iter().filter(|problem| problem.starts_with("item")).map(line).collect()
-}
-
-/// The reply once a mail's row is in: text and HTML, with a NOTE of what to check when something was not clear.
-/// Change the wording here.
-fn docket_text(docket: &str, check: &[String]) -> (String, String) {
-    let mut text = format!("Docket created successfully. Please refer to the docket number {docket}.\r\n");
-    let mut html = format!("<p>Docket created successfully. Please refer to the docket number <b>{}</b>.</p>", escaped(docket));
-    if !check.is_empty() {
-        text += "\r\nNOTE, please check:\r\n";
-        html += "<p><b>NOTE, please check:</b></p><ul>";
-        for line in check {
-            text += &format!("- {line}\r\n");
-            html += &format!("<li>{}</li>", escaped(line));
-        }
-        html += "</ul>";
-    }
-    (text + SIGNATURE, html + "<p>Regards,<br>Enquiry Engine</p>")
+/// The reply once a mail's row is in: text and HTML. Change the wording here.
+fn docket_text(docket: &str) -> (String, String) {
+    let text = format!("Docket created successfully. Please refer to the docket number {docket}.\r\n{SIGNATURE}");
+    (text, format!("<p>Docket created successfully. Please refer to the docket number <b>{}</b>.</p><p>Regards,<br>Enquiry Engine</p>", escaped(docket)))
 }
 
 /// Each mail whose register row is in (an enquiry, or a "Create a docket for" request) gets a reply on the same mail, to
-/// its sender (Cc DOCKET_CC), with the Docket No and what to check. Once per mail; a failed send stops here and is tried
+/// its sender (Cc DOCKET_CC), with the Docket No. Once per mail; a failed send stops here and is tried
 /// again next cycle. Returns how many went out.
 // shortcut: a docket called off after this reply gets no second mail; add one if the tender team asks for it
 pub fn tell_dockets(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
@@ -467,7 +447,7 @@ pub fn tell_dockets(cfg: &Config, db: &mut postgres::Client) -> Result<usize> {
         let password = analyse::secret(&mb.password_env)?;
         let host = mb.host.replacen("imap.", "smtp.", 1);
         let (message_id, date) = stamp("docket", mail.id, &mb.address)?;
-        let (text, html) = docket_text(&mail.docket, &to_check(mail.problems.as_deref()));
+        let (text, html) = docket_text(&mail.docket);
         let subject = mail.subject.as_deref().unwrap_or("");
         let cc = Some(DOCKET_CC).filter(|cc| !cc.eq_ignore_ascii_case(&mail.sender));
         let reply = message(&mb.address, &mail.sender, cc, subject, mail.message_id.as_deref(), &message_id, &date, &text, &html, &[]);
@@ -485,18 +465,9 @@ mod tests {
 
     #[test]
     fn the_docket_reply_answers_the_request_with_its_number() {
-        let (text, html) = docket_text("ENQ-22648-25-26", &[]);
+        let (text, html) = docket_text("ENQ-22648-25-26");
         assert_eq!(text, format!("Docket created successfully. Please refer to the docket number ENQ-22648-25-26.\r\n{SIGNATURE}"));
-        assert!(html.contains("<b>ENQ-22648-25-26</b>") && !text.contains("NOTE") && !html.contains("NOTE"));
-        // An enquiry with an item that was not clear (mail 1336): the reply names it. The engine's own notes stay out.
-        let problems = r#"["item \"XLPE Cable 3.3 kV <33 kV> (Q2)\": quantity or unit not clear (no unit)", "same thread as mail 198, which already has a row", "item list may be incomplete: the BOQ sheet has 4 more pages"]"#;
-        let check = to_check(Some(problems));
-        assert_eq!(check, ["item \"XLPE Cable 3.3 kV <33 kV> (Q2)\": quantity or unit not clear (no unit). It is not entered in the item list.", "item list may be incomplete: the BOQ sheet has 4 more pages"]);
-        let (noted, noted_html) = docket_text("ENQ-22657-25-26", &check);
-        assert!(noted.contains("ENQ-22657-25-26.\r\n\r\nNOTE, please check:\r\n- item \"XLPE Cable 3.3 kV <33 kV> (Q2)\": quantity or unit not clear (no unit). It is not entered in the item list.\r\n- item list may be incomplete"));
-        assert!(noted.ends_with(SIGNATURE) && noted_html.contains("<li>item &quot;XLPE Cable 3.3 kV &lt;33 kV&gt; (Q2)&quot;: quantity"));
-        // A row without notes (a docket request has none), or with notes that are not a list.
-        assert!(to_check(None).is_empty() && to_check(Some("null")).is_empty() && to_check(Some("[]")).is_empty());
+        assert!(html.contains("<b>ENQ-22648-25-26</b>"));
         let subject = "Create a docket for Jaipur Vidyut Vitran Nigam Limited | TN-123";
         let mail = message("entry@gmail.com", "tender@gmail.com", Some(DOCKET_CC), subject, Some("req@mail.gmail.com"), "docket.1323.2@gmail.com", "Tue, 29 Dec 2026 10:00:00 +0000", &text, &html, &[]);
         for header in ["To: <tender@gmail.com>\r\n", "In-Reply-To: <req@mail.gmail.com>\r\n", "References: <req@mail.gmail.com>\r\n"] {
