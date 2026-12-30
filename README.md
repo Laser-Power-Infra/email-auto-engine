@@ -527,7 +527,7 @@ flowchart TD
 9. If the Reference No is already in the register, someone entered it by hand: leave it.
 10. Fill the Sales Enquiry 3 form with the details, the mail's print and its files, and submit it.
 11. Find the new row and its Docket No.
-12. Add the items to the item list under that Docket No. Then laserentry replies on the mail (same thread, to its sender, Cc chandan@laserpowerinfra.com): "Docket created successfully. Please refer to the docket number ENQ-…". When something was not clear the reply ends with "NOTE, please check:" and one line for each: an item left out of the item list because its quantity or unit is not clear, an item list that was not read or may be incomplete. Once per mail (`emails.docket_told_at`); a failed send is tried again next cycle. The wording is `docket_text` in `party.rs`. Enquiries written before 29 Dec 2026 got no reply.
+12. Add the items to the item list under that Docket No. Then laserentry replies on the mail (same thread, to its sender, Cc chandan@laserpowerinfra.com): "Docket created successfully. Please refer to the docket number ENQ-…". When something was not clear the reply ends with "NOTE, please check:" and one line for each: an item left out of the item list because its quantity or unit is not clear, an item list that was not read or may be incomplete. Once per mail (`emails.docket_told_at`); a failed send is tried again next cycle. The wording is `docket_text` in `party.rs`. Enquiries that came before 30 Dec 2026 got no reply.
 13. Later, once marketing fills the Utility, copy it with the usual STATE and Country into the item rows.
 
 ### 2. Party not in our list: ask on the mail
